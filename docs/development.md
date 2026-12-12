@@ -5,7 +5,7 @@ For SDK installation and explicit writes, see the [overview](../README.md).
 
 ## Setup and source layout
 
-Use macOS 26 or later, full Xcode with Swift 6.3 or newer, Git and mise
+Use macOS 26 or later, Xcode for the native C build, Git and mise
 2026.10.15 or later. Set `DEVELOPER_DIR` to the selected Xcode's
 `Contents/Developer` directory when using another installation.
 Review [mise.toml](../mise.toml) and [rust-toolchain.toml](../rust-toolchain.toml)
@@ -22,73 +22,60 @@ The Rust fetch prepares locked dependencies for offline checks and the native
 framework build. The shared commands fetch the public SDK Tooling revision in
 [sdk-tooling.toml](../sdk-tooling.toml) on first use.
 
-Before opening a consuming SwiftPM or Xcode project, run
-`mise exec -- make prepare-native` in the SDK checkout. It verifies and reuses
-an existing framework or builds it from the local source into the ignored
-`Artifacts/` directory.
+`mise exec -- make prepare-native` reuses a verified framework or builds it
+into the ignored `Artifacts/` directory. C verification prepares the framework
+before running.
 
-Swift sources and tests live in `Sources/` and `Tests/`. Rust crates live in
-`crates/`, with C ABI tests under `crates/ffi/tests/c/`. Independent clients
-live in `fixtures/consumers/`.
+Rust crates live in `crates/`. The C ABI fixture is in `crates/ffi/tests/c/`,
+and independent Rust and C clients are in `fixtures/consumers/`.
 
 ## First test
 
-Run `mise exec -- make test` for the Swift tests after setup. The target
-prepares the native framework automatically. Run `mise exec -- make check`
-for the full source check, including the C ABI and standalone SwiftPM client.
+Run `mise exec -- make test-rust` for the locked, offline Rust suite after
+setup. `mise exec -- make check` also runs source lint, Clippy and the C ABI
+fixture against the native framework.
 
 ## Choose a check
 
 `make help` lists the available targets; the default `make` runs `make check`.
 Run Make targets through `mise exec --` so their recipes use the pinned tools.
 
-| Command                         | Coverage                                                                                   | Executes tests |
-| ------------------------------- | ------------------------------------------------------------------------------------------ | -------------- |
-| `make check`                    | Source lint, Rust Clippy and tests, C ABI, Swift tests and the standalone SwiftPM consumer | Yes            |
-| `make check-distribution`       | Distribution fixture tests, C ABI and independent Rust and C clients                       | Yes            |
-| `make lint`                     | Owned source formatting, lint and workflow checks                                          | No             |
-| `make lint-rust`                | Rust workspace Clippy, locked/offline                                                      | No             |
-| `make prepare-native`           | Reuse a verified macOS framework or build it from the local source                         | No             |
-| `make native-verify`            | Source/artifact receipt, notices, exports and platform verification                        | No             |
-| `make check-rust`               | Rust workspace library and test compilation, locked/offline                                | No             |
-| `make check-swift`              | Strict Swift library and test compilation against the generated framework                  | No             |
-| `make check-fast`               | Owned source lint and both Rust/Swift compilation checks                                   | No             |
-| `make test-rust`                | Rust workspace tests and doctests, locked/offline                                          | Yes            |
-| `make test`                     | Strict Swift tests against the generated framework                                         | Yes            |
-| `make test-consumer`            | Standalone SwiftPM public-API consumer                                                     | Yes            |
-| `make test-c`                   | Native verification and disposable-store C ABI consumer                                    | Yes            |
-| `make test-distribution-tools`  | SDK build/fixture policy tests                                                             | Yes            |
-| `make test-installed-consumers` | Independent Git Rust and installed C clients using fresh consumer directories              | Yes            |
-| `make acceptance`               | `check` and `check-distribution`                                                           | Yes            |
-| `make clean`                    | Remove checkout-local build outputs                                                        | No             |
+| Command                         | Coverage                                                                      | Executes tests |
+| ------------------------------- | ----------------------------------------------------------------------------- | -------------- |
+| `make check`                    | Source lint, Rust Clippy and tests, and the C ABI fixture                     | Yes            |
+| `make check-distribution`       | Distribution fixture tests, C ABI and independent Rust and C clients          | Yes            |
+| `make lint`                     | Owned source formatting, lint and workflow checks                             | No             |
+| `make lint-rust`                | Rust workspace Clippy, locked/offline                                         | No             |
+| `make prepare-native`           | Reuse a verified macOS framework or build it from the local source            | No             |
+| `make native-verify`            | Source/artifact receipt, notices, exports and platform verification           | No             |
+| `make check-rust`               | Rust workspace library and test compilation, locked/offline                   | No             |
+| `make check-fast`               | Source lint and Rust compilation                                              | No             |
+| `make test-rust`                | Rust workspace tests and doctests, locked/offline                             | Yes            |
+| `make test-c`                   | Native verification and disposable-store C ABI consumer                       | Yes            |
+| `make test-distribution-tools`  | SDK build/fixture policy tests                                                | Yes            |
+| `make test-installed-consumers` | Independent Git Rust and installed C clients using fresh consumer directories | Yes            |
+| `make acceptance`               | `check` and `check-distribution`                                              | Yes            |
+| `make clean`                    | Remove checkout-local build outputs                                           | No             |
 
 Use compilation checks while editing and run the relevant tests before handoff.
 `make acceptance` runs the full local macOS gate against the source-matched
 framework, using the tools and workspace dependencies from [setup](#setup-and-source-layout).
 See [independent consumers](#independent-consumers-and-ci) for the fresh Rust cache
 and [distribution checks](#maintainer-distribution-checks) for Windows and CI.
-Swift and C build and test targets prepare the native framework before using it.
+The Rust suites exercise storage and recovery behavior. The C fixture
+exercises ownership, opaque bytes, typed errors and recovery across the C ABI.
 
-The Rust suites own storage and recovery behavior. The C and Swift suites
-exercise it through their respective interfaces and verify how they handle
-ownership, opaque bytes and typed failures.
+`mise exec -- make format` formats owned source. Static checks select files
+with Git and exclude native artifacts and original notices.
 
-`mise exec -- make format` formats owned source. Static checks select files with
-Git and exclude native artifacts and original notices. Swift tests use complete
-concurrency checks and warnings as errors against UUID-owned temporary stores.
-
-`CARGO` and `SWIFT` accept executable paths. Use command-scoped `PATH`,
-`RUSTFLAGS` and `DEVELOPER_DIR` for provisioned tools. Keep the pinned Rust
-toolchain on `PATH` for Cargo and the native builder. Reuse `target/` and
-`.build/` between edits, or use `CARGO_TARGET_DIR` for a task-owned Rust
-directory. Native builds use `target/native`.
+`CARGO` accepts an executable path. Use command-scoped `PATH`, `RUSTFLAGS`
+and `DEVELOPER_DIR` for provisioned tools. A task can use `CARGO_TARGET_DIR`
+for its own Rust build directory. Native builds use `target/native`.
 
 ## Independent consumers and CI
 
-`make test-consumer` runs `fixtures/consumers/swift` against a fresh copy of the
-installable SDK, checking opaque-byte round trips and stale-generation rejection
-through the public product. Run `make test-installed-consumers` from a clean,
-committed macOS checkout to run the independent Rust Git and installed C fixtures.
+Run `make test-installed-consumers` from a clean, committed macOS checkout
+to run the independent Git Rust and installed C fixtures.
 Both check opaque bytes and generation conflicts in temporary stores. The Rust
 fixture resolves a fresh lock at the exact SDK commit and uses the registry to
 populate its cache. The C fixture uses a copied framework and notices.
@@ -108,11 +95,10 @@ Choose an unused evidence path outside the checkout for the report and its
 companion lock and metadata files. The report ties the checked-out SDK commit to
 the isolated Rust and C fixture results.
 
-The [SDK workflow](../.github/workflows/check.yml) prepares the native framework,
-then runs strict Swift tests and the standalone SwiftPM client on macOS 26 and
-27. The source workflow runs Rust checks on macOS and Windows x64.
-Documentation-only changes run Markdown formatting and local link checks.
-Manual runs can select macOS, Windows or both.
+The [SDK workflow](../.github/workflows/check.yml) prepares the native
+framework and runs the source and C checks on macOS. Windows x64 runs the
+Rust checks. Documentation-only changes run Markdown formatting and local
+link checks. Manual runs can select macOS, Windows or both.
 
 ## Maintainer distribution checks
 

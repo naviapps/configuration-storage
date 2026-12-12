@@ -1,29 +1,22 @@
 # Backup and recovery
 
-Rust owns the recovery rules below for every binding. The host decodes and
+The SDK applies the same recovery rules through Rust and C. The host decodes and
 validates the opaque payload, decides when recovery is appropriate, and
 obtains approval before writing. Keep existing data and pending in-memory
 edits through that decision.
 
 See the [SDK overview](../README.md) for store setup.
-Examples below use Swift.
 
 ## Backup validation and restore
 
-```swift
-let preparation = try await store.prepareBackup(expectedGeneration: saved.generation!)
-if let existing = preparation.backup {
-  // The host must validate existing.snapshot.payload before authorizing replacement or reuse.
-}
-let backup = try await store.createBackup(
-  expectedGeneration: saved.generation!, token: preparation.token)
+Call `store.prepare_backup(expected_generation)` with the accepted primary
+generation. Validate the exact bytes in `preparation.backup` when it holds a
+checkpoint. After the host approves the held checkpoint or its absence, call
+`store.create_backup(expected_generation, &preparation.token)`.
 
-let candidate = try await store.readBackup()
-// The host must decode and semantically validate candidate.snapshot.payload here.
-// Only after that validation and the host's recovery decision, while the selected
-// raw state still matches this candidate:
-let restored = try await store.restoreBackup(token: candidate.token)
-```
+To restore, call `store.read_backup()` and validate the returned
+`candidate.snapshot.payload` against the host schema. After approval, call
+`store.restore_backup(&candidate.token)`. The SDK rejects stale approval.
 
 Backup preparation holds the verified checkpoint or its absence together with
 an outer rotation token under the root lock. Validate any held payload before
@@ -50,14 +43,14 @@ if the selection changes. Even when the backup's bytes and timestamp are
 unchanged, a selection change invalidates its earlier token.
 
 Backups, candidates and recovery copies expose signed fractional Unix seconds,
-including dates before 1970. These are filesystem timestamps. Swift exposes
-`modifiedAtUnixSeconds` for equality and Codable and `modifiedAt` for display.
+including dates before 1970. Read `modified_at` in Rust or `modifiedAt` in
+the C response. The timestamps come from the filesystem.
 
 ### Retained data
 
 Restore selects a fresh database and write generation while retaining every previous
 generation file. Older writer baselines remain stale. Raw SQLite families are preserved
-before automatic recovery where necessary; an error's `recoveryDirectory` identifies raw
+before automatic recovery where necessary; an error's `recovery_directory` (`recoveryDirectory` in C JSON) identifies raw
 evidence, not a verified logical backup. A corrupt, foreign, missing selected or newer-format
 store must not be replaced by a seed or an empty snapshot.
 Before an initial save, Rust rechecks that the root still has no selected or
@@ -92,14 +85,10 @@ captures are rejected and never overwritten automatically.
 ### Reconstruct a damaged checkpoint
 
 Ordinary backup creation requires a healthy checkpoint or its recorded absence.
-To reconstruct an invalid checkpoint, first validate the current primary payload
-and obtain the host's approval:
-
-```swift
-let token = try await store.prepareBackupRebuild(expectedGeneration: saved.generation!)
-let rebuilt = try await store.rebuildBackup(
-  expectedGeneration: saved.generation!, token: token)
-```
+To reconstruct an invalid checkpoint, validate the current primary payload
+and obtain the host's approval. Call
+`store.prepare_backup_rebuild(expected_generation)`, then pass the returned
+token to `store.rebuild_backup(expected_generation, &token)`.
 
 Preparation and publication require the same verified primary generation. The token
 also binds the raw primary selection and backup selector/family. Changes require a
@@ -130,20 +119,20 @@ healthy copies; unchanged updates remain no-ops.
 
 ## Errors and compatibility
 
-`ConfigurationStorageError.Code` carries stable native failures: `invalidConfiguration`,
-`storeMissing`, `ownerMismatch`, `invalidStoredData`, `unsupportedFormatVersion`, `conflict`, `busy`,
-`notInitialized`, `backupMissing`, `backupChanged`, `invalidRecoveryCopy`,
-`unsupportedRecoveryVersion`, `restoreChanged`, `snapshotCandidateMissing`,
-`rawRecoveryLimitExceeded` and `ioFailure`. The facade additionally
-reports `unsupportedABIVersion` and `invalidNativeResponse` for native contract failures.
+Rust returns a `Failure` with an `ErrorCode`. The C response uses the
+corresponding JSON code, such as `invalidConfiguration`, `storeMissing`,
+`ownerMismatch`, `invalidStoredData`, `unsupportedFormatVersion`, `conflict`,
+`busy`, `notInitialized`, `backupMissing`, `backupChanged`,
+`invalidRecoveryCopy`, `unsupportedRecoveryVersion`, `restoreChanged`,
+`snapshotCandidateMissing`, `rawRecoveryLimitExceeded` and `ioFailure`.
 Messages contain codes rather than payload contents; the host owns localized explanations.
 The native JSON metadata omits an optional recovery location that cannot be represented as Unicode.
 It still returns the original error code and retains the raw files; it never substitutes
 a lossy path or aborts while encoding that failure.
 
-`unsupportedFormatVersion` identifies an unsupported stored SQLite format;
-`unsupportedABIVersion` identifies an incompatible native ABI before the store opens.
-Native ABI 15 applies to the store and independent recovery-copy commands.
+`UnsupportedFormatVersion` identifies an unsupported stored SQLite format.
+For C, compare `configuration_storage_abi_version()` with the shipped header
+before opening a store. ABI 15 covers store and recovery-copy calls.
 Store and recovery requests pass payload bytes separately from JSON metadata.
 Update native libraries and bindings together. The SQLite and portable recovery-copy
 formats remain unchanged.
@@ -182,14 +171,13 @@ update the selected file; this is not a history of every save. A lost or malform
 selector never authorizes adopting an arbitrary retained file. The host can instead
 inspect owned generation and backup files without depending on the private SQLite layout:
 
-```swift
-let page = try await store.listSnapshotCandidates(limit: 64, after: nil)
-for reference in page.candidates {
-  let candidate = try await store.readSnapshotCandidate(id: reference.id)
-  // Decode and validate candidate.snapshot.payload with the host's schema.
-  // The host chooses whether to prepare and explicitly confirm a restoration.
+```rust
+let page = store.list_snapshot_candidates(64, None, None)?;
+for reference in &page.candidates {
+    let candidate = store.read_snapshot_candidate(&reference.id)?;
+    // Validate candidate.snapshot.payload with the host schema before review.
 }
-// Pass page.nextCursor back as `after` to continue, if it is non-nil.
+// Pass page.next_cursor.as_deref() as the next call's cursor.
 ```
 
 An unscoped listing returns unverified references from both managed locations. A rebuild
@@ -202,7 +190,7 @@ layout can also be inspected. IDs are
 opaque file references, not editing-generation tokens or filesystem paths. Unknown
 names, links and directories are left untouched and omitted. Each call holds the
 root lock. Limits range from 1 through 256; pagination uses ID order, not modification
-dates, and `nextCursor` is the last returned ID when more entries remain. Concurrent
+dates, and `next_cursor` is the last returned ID when more entries remain. Concurrent
 file changes across calls require restarting from the first page for a fresh scan.
 
 On macOS, if opening an existing regular lock file for writing is denied, the
@@ -225,18 +213,18 @@ The store uses single-database transactions; these references can name attached
 files outside the managed family. Live operations preserve the raw journal evidence. See the
 [SQLite rollback-journal format](https://www.sqlite.org/fileformat2.html#the_rollback_journal).
 
-`ConfigurationSnapshotCandidate` returns initialized immutable snapshot bytes, the
-copied main file's original signed modification date and the selection observation. Inspection
-does not advance an editing baseline, choose a payload, authorize a write or delete
-retained data. Hosts validate these held bytes, call `prepareRestore(payload:)`
-before presenting their restore decision, and pass the same bytes and token to
-`restoreSnapshot(payload:token:)`. Existing raw-selection conflict checks still apply.
+A `SnapshotCandidate` owns the initialized payload, the copied main file's
+original modification time and the selection observation. Inspection leaves the
+editing baseline and retained files in place. The host validates the held bytes,
+calls `prepare_restore(payload)` before presenting the restore decision, and
+uses those same bytes and token with `restore_snapshot(payload, &token)` after
+approval. The raw-selection conflict checks still apply.
 
-Swift response decoding also rejects inconsistent snapshot nullness, missing keys,
-empty initialized generations, empty backup identities and non-finite dates as
-`invalidNativeResponse` at the native boundary. Initialized empty payloads, opaque
-nonempty identifiers and signed finite dates remain valid. Host schema validation
-is independent of these SDK envelope checks.
+An initialized response carries an opaque nonempty generation, including
+when the payload has zero bytes. An uninitialized response omits the payload
+through a null C view pointer. Recovery identities are opaque and nonempty,
+and modification times are finite. Validate the response shape separately
+from the application's payload schema.
 
 ## Portable recovery copies
 
@@ -244,13 +232,16 @@ A recovery copy can contain an accepted in-memory edit even when its primary sto
 cannot be written. Its file operations are independent of any store root and select no
 application namespace. Hosts retain their complete payload, schema and UI policy.
 
-```swift
-try await ConfigurationRecoveryCopy.write(payload: acceptedDraft, to: selectedURL)
-let copy = try await ConfigurationRecoveryCopy.read(from: selectedURL)
-// Validate copy.payload against the host's schema.
-let token = try await store.prepareRestore(payload: validatedPayload)
-// Present the host's explicit restore review before committing this token.
-let restored = try await store.restoreSnapshot(payload: validatedPayload, token: token)
+```rust
+use configuration_storage::{read_recovery_copy, write_recovery_copy};
+
+let limit = 16 * 1024 * 1024;
+write_recovery_copy(selected_path, accepted_draft, limit)?;
+let copy = read_recovery_copy(selected_path, limit)?;
+// Validate copy.payload against the host schema.
+let token = store.prepare_restore(&copy.payload)?;
+// Present the explicit review. Commit only after approval.
+let restored = store.restore_snapshot(&copy.payload, &token)?;
 ```
 
 The path must be absolute and contain neither parent components nor embedded
@@ -263,7 +254,7 @@ reject final symbolic links. On Unix, a named pipe substituted during opening
 cannot make the read wait for a writer. The host must protect its live managed
 directories when selecting the resolved destination and obtain any replacement
 confirmation.
-Resource limits default to 16 MiB and cannot exceed the engine's 64 MiB maximum.
+Set a limit between 1 byte and 64 MiB for each recovery copy operation.
 
 The binary copy format is `NVCSCOPY`, a little-endian UInt32 version (1), a
 little-endian UInt64 payload length, a 32-byte SHA-256 digest, then exact payload bytes.
@@ -271,7 +262,7 @@ The digest hashes `configuration-storage-recovery-copy-v1` followed by a zero by
 the preceding 20 header bytes, and the payload. Truncation, trailing bytes, corruption
 and excessive lengths are rejected. This checksum proves integrity, not authenticity;
 no app identity, license, storage owner or payload schema is inferred from a copy.
-`modifiedAt` is the opened file's modification time, not an application-edit timestamp.
+`modified_at` records the opened file's modification time.
 Dates before the Unix epoch remain valid metadata and retain their negative value.
 
 Restore preparation binds the host-reviewed immutable bytes to the current raw
@@ -285,6 +276,5 @@ its editing session. A source file changing after `read` cannot alter the immuta
 payload already reviewed by the host.
 
 `invalidRecoveryCopy` denotes malformed/corrupt copy bytes; `unsupportedRecoveryVersion`
-is independent of the SQLite storage format and native ABI. Copy I/O never restores or
-saves a primary store. Cancellation before native entry prevents I/O; acknowledged
-writes remain successful after late cancellation.
+is independent of the SQLite storage format and native ABI. Copy I/O leaves the primary store untouched. Hosts can cancel before issuing
+a synchronous call and must retain the result of a dispatched write.

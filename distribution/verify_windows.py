@@ -47,8 +47,8 @@ def run_c_fixtures(candidate, native, import_library, tools, env):
         )
         windows.require_pe_machine(executable, "x64")
         with temporary_workspace(candidate, prefix=f"{name}-") as work:
-            arguments = (work / "store",) if name == "abi" else ()
-            subprocess.run((executable, *arguments), cwd=work, env=env, check=True)
+            store_argument = work / "store" if name == "abi" else work
+            subprocess.run((executable, store_argument), cwd=work, env=env, check=True)
 
 
 def main():

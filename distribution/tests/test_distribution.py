@@ -1,9 +1,33 @@
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from distribution import verify_windows as windows
 
 
 class WindowsDistributionTests(unittest.TestCase):
+    def test_both_windows_c_fixtures_receive_their_owned_directory_argument(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(windows.c_compiler, "compile_c"),
+            patch.object(windows.windows, "require_pe_machine"),
+            patch.object(windows.subprocess, "run") as run,
+        ):
+            candidate = Path(directory).resolve()
+            native = SimpleNamespace(ffi=candidate)
+            windows.run_c_fixtures(candidate, native, candidate / "sdk.dll.lib", candidate, {})
+
+        abi, consumer = run.call_args_list
+        abi_work = abi.kwargs["cwd"]
+        consumer_work = consumer.kwargs["cwd"]
+        self.assertEqual(abi.args[0], (candidate / "abi.exe", abi_work / "store"))
+        self.assertEqual(consumer.args[0], (candidate / "c-consumer.exe", consumer_work))
+        self.assertEqual(abi_work.parent, candidate)
+        self.assertEqual(consumer_work.parent, candidate)
+        self.assertNotEqual(abi_work, consumer_work)
+
     def test_windows_sqlite_uses_static_crt_without_overwriting_worker_environment(self):
         env = {
             "CARGO_ENCODED_RUSTFLAGS": "-Ctarget-feature=+crt-static",

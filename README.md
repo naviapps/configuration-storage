@@ -1,55 +1,17 @@
 # ConfigurationStorage
 
-Opaque, transactional configuration snapshots backed by a Rust engine and a synchronous C ABI.
-The Swift product and module are `ConfigurationStorage`; its native framework is
-`CConfigurationStorage.xcframework`. Swift requires Swift 6.3 and macOS 26 or later.
-The Swift binding requires native ABI 15.
+Opaque, transactional configuration snapshots for Rust and C. The store
+uses bundled SQLite. The C interface is synchronous and uses native ABI 15.
 
-## Documentation
+- [Install for Rust or C](#install-from-rust-or-c).
+- [Open and write a store](#explicit-writes).
+- [Backup and recovery](docs/RECOVERY.md) covers checkpoint review, retained
+  snapshots and portable copies.
+- [Development](docs/development.md) covers builds and acceptance.
 
-- [Swift usage](#explicit-writes).
-- [Backup and recovery](docs/RECOVERY.md): checkpoint review, retained snapshots,
-  raw recovery evidence and the portable-copy format.
-- [Development](docs/development.md): first local test, contributor setup and
-  distribution checks.
-
-## Install with Swift Package Manager
-
-Check out a reviewed SDK revision locally. Follow the
-[dependency setup](docs/development.md#setup-and-source-layout), then run
-`mise exec -- make prepare-native` in the SDK checkout. SwiftPM uses the
-generated XCFramework under `Artifacts/`.
-
-In the consumer's `Package.swift`, add the checkout as a local dependency
-and select the `ConfigurationStorage` product. The example assumes the
-two checkouts are siblings.
-
-```swift
-// swift-tools-version: 6.3
-import PackageDescription
-
-let package = Package(
-  name: "StorageClient",
-  platforms: [.macOS(.v26)],
-  dependencies: [
-    .package(path: "../configuration-storage"),
-  ],
-  targets: [
-    .executableTarget(
-      name: "StorageClient",
-      dependencies: [
-        .product(name: "ConfigurationStorage", package: "configuration-storage"),
-      ]),
-  ]
-)
-```
-
-Import `ConfigurationStorage` from `Sources/StorageClient/` and run
-`swift build` from the consumer checkout.
-
-Clients using a direct SwiftPM Git dependency or the .NET library can keep
-using the published revision `8f4b275196f2de390c000b8505320cc710726bd9`.
-See its [SwiftPM guide](https://github.com/naviapps/configuration-storage/blob/8f4b275196f2de390c000b8505320cc710726bd9/README.md#install-with-swift-package-manager)
+Clients using the SwiftPM Git dependency or the .NET library can keep using
+published revision `8f4b275196f2de390c000b8505320cc710726bd9`. See its
+[SwiftPM guide](https://github.com/naviapps/configuration-storage/blob/8f4b275196f2de390c000b8505320cc710726bd9/README.md#install-with-swift-package-manager)
 and [.NET guide](https://github.com/naviapps/configuration-storage/blob/8f4b275196f2de390c000b8505320cc710726bd9/bindings/dotnet/README.md#install).
 
 ## Install from Rust or C
@@ -89,93 +51,72 @@ coalesce saves in the host.
 
 ## Responsibility
 
-Rust owns file ownership, transactional writes, explicit generation conflicts, storage-format
-and integrity checks, logical backups, backup identity rechecks and non-destructive restore.
-Swift owns actor isolation, the native handle lifetime and conversion between owned native
-results and immutable Swift values. Payloads cross the C ABI as opaque bytes independently of
-JSON metadata. The SQLite storage format and portable recovery copy format remain unchanged.
-
-The host chooses the directory and owner, payload schema, semantic validation, migrations,
-editing baseline, save timing, retry/merge decisions, backup timing and recovery confirmation.
-There is no application import, namespace inference, Defaults access, scheduler, automatic
-save, migration policy, consent policy or UI in this package.
+The engine owns files, transactions, generation conflicts, integrity checks,
+logical backups and non-destructive restore. C requests pass opaque payload
+bytes separately from JSON metadata. Hosts own payload schemas, migration,
+editing baselines, save timing, conflict resolution and recovery decisions.
 
 ## Explicit writes
 
-```swift
-import ConfigurationStorage
+```rust
+use configuration_storage::{Configuration, ConfigurationStore};
 
-let store = ConfigurationStore(
-  configuration: .init(
-    directory: storageDirectory, // Host-selected file URL.
-    owner: "com.example.application",
-    maximumPayloadBytes: 16 * 1024 * 1024))
-
-let editingBase = try await store.load()
-// The host decodes and validates editingBase.payload, then produces encodedDraft.
-let saved = try await store.save(
-  expectedGeneration: editingBase.generation,
-  payload: encodedDraft)
+let store = ConfigurationStore::open(Configuration {
+    directory: storage_directory,
+    owner: "com.example.application".into(),
+    maximum_payload_bytes: 16 * 1024 * 1024,
+})?;
+let editing_base = store.load()?;
+// The host validates editing_base.payload and produces encoded_draft.
+let saved = store.save(editing_base.generation.as_deref(), &encoded_draft)?;
 ```
 
-Call `saveGeneration(expectedGeneration:payload:)` when retaining the encoded
-draft locally. It performs the same transaction and returns the committed
-generation. The Rust equivalent is `ConfigurationStore::save_generation`.
+Call `save_generation` when the host already retains the encoded draft and
+only needs the committed generation. It performs the same transaction as
+`save`.
 
-Construction performs no I/O. The first actor operation validates the configuration
-and opens the store. Use an absolute file URL without `..` components. Store and
-recovery-copy URLs accept an empty host or `localhost` and reject user information,
-ports, queries, fragments, encoded slashes and NUL characters. Use
-`URL(fileURLWithPath:)` for literal question marks or hashes. Mounted volumes use
-their local file paths.
+Use an absolute directory path without parent components. The engine resolves
+existing parent aliases before creating missing directories and keeps that
+resolved root for the lifetime of the handle. The store root, its managed
+subdirectories and files reject symbolic links. The payload limit must be 1
+byte through 64 MiB. Oversized saves and restores fail before publication.
 
-The engine resolves existing parent aliases before creating missing directories,
-and an open handle keeps the resolved root if an alias changes. The managed root,
-its subdirectories and files reject symbolic links. Payload limits default to
-16 MiB and accept 1 byte through 64 MiB. Oversized save and restore requests fail
-before encoding or opening a lazy store.
+`ConfigurationStore::open` opens an owned store or claims an empty root.
+Use `ConfigurationStore::open_existing` or the C equivalent
+`configuration_storage_store_open_existing` to require an existing owned root.
+Existing-only admission checks ownership and locking without creating either
+the root or the lock. Snapshot validation happens during subsequent operations.
+An absent root reports `StoreMissing`; an unclaimed or foreign root reports
+`OwnerMismatch`.
 
-To require an existing owned store, use `ConfigurationStore(openingExisting: configuration)`.
-To check admission immediately, await `ConfigurationStore.openExisting(configuration:)`.
-That method corresponds to Rust `ConfigurationStore::open_existing`, C
-`configuration_storage_store_open_existing`.
-Only an absent root returns `storeMissing`; an unclaimed or foreign root returns
-`ownerMismatch`. This mode never creates a root or lock. Opening checks ownership
-and locking; snapshot validation happens during subsequent operations.
-To open or claim a store immediately, await `ConfigurationStore.open(configuration:)`.
+An uninitialized `Snapshot` has `None` for both `generation` and `payload`.
+An initialized empty payload has a generation and `Some(Vec::new())`. Keep
+the generation associated with the snapshot being edited and pass it unchanged
+to `save`. Use `None` only to initialize a store. A stale generation reports
+`Conflict`. Observing a later `load` leaves the host's editing baseline
+unchanged. The opaque generation binds the stored write UUID, owner and
+verified payload digest. Saving identical bytes with the current generation
+retains it.
 
-`ConfigurationSnapshot.generation` and `payload` are both `nil` for an uninitialized
-store. An initialized empty payload is `Data()` with a generation. Keep the generation
-associated with the snapshot being edited and pass it unchanged to `save`; `nil`
-only initializes an uninitialized store. A stale generation fails with `.conflict`.
-A later `load()` never advances the host's editing baseline. The opaque generation
-depends on the stored write UUID, owner and verified payload digest. A changed
-payload with a matching digest changes that generation even if the write UUID
-is unchanged. Saving unchanged bytes with the current generation retains it.
+Unreadable, foreign, missing selected or newer-format data requires an
+explicit recovery decision before seeding. Retained generations, backups and
+raw recovery evidence also prevent initialization over an apparently empty
+selection.
 
-Unreadable, foreign, missing selected or newer-format data must not be replaced
-with a seed. Retained generations, backups and raw recovery evidence also prevent
-an apparently empty selection from being treated as a fresh store.
+Instances and processes can encounter `Busy` while competing for the store
+lock. The host controls scheduling and may cancel before dispatching a
+synchronous call. Keep the result of any dispatched write, including a
+successful commit after late cancellation.
 
-Actors serialize their operations; other instances or processes can encounter `.busy`.
-The host decides how to handle contention and conflicts. Cancellation before native
-entry prevents I/O. Once synchronous native work begins, it runs to completion and
-delivers its result, including a confirmed write after late cancellation.
+Use `prepare_backup`, review the held checkpoint or its absence, and pass the
+preparation token to `create_backup`. Restore uses a separate token. See the
+[recovery guide](docs/RECOVERY.md) for the review and retention rules.
 
-Backup rotation requires `prepareBackup`, host validation of its held backup or
-absence, and `createBackup` with the preparation token. Restore uses a separate
-backup token. The [backup and recovery guide](docs/RECOVERY.md) covers review,
-damaged checkpoints, retained snapshots and portable copies.
+## Independent clients
 
-## Test fixtures
-
-`ConfigurationStorageTestSupport` is an optional Swift product for explicitly owned
-temporary stores. `ConfigurationStorageFixture` inspects opaque payloads and
-installs deliberate corruption or write failures without exposing the runtime
-schema to host tests. Import it only in test targets. Construction performs no I/O
-and never cleans up a directory; the caller must own and retire its fixture.
-Product payload schemas, previous product SQL fixtures and migration tests remain
-in the host application. Ordinary consumers need only `ConfigurationStorage`.
+The [Rust client](fixtures/consumers/rust/src/main.rs) checks opaque bytes,
+generation conflicts and backup rotation. The [C client](fixtures/consumers/c/main.c)
+checks the installed framework, generation conflicts and bounded restore.
 
 ## License
 
