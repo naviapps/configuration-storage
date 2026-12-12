@@ -16,7 +16,7 @@ These tests use the tracked XCFramework. For another Xcode installation, set
 
 ## Setup and source layout
 
-The full contributor check also uses Git and mise. Review [mise.toml](../mise.toml)
+The full contributor check also uses Git and mise 2026.10.15 or later. Review [mise.toml](../mise.toml)
 for Python and static tools, [global.json](../global.json) for .NET, and
 [rust-toolchain.toml](../rust-toolchain.toml) for Rust, rustfmt and Clippy.
 
@@ -28,8 +28,8 @@ mise exec -- make check
 ```
 
 The fetch prepares the locked Rust dependencies for offline checks on the host.
-Contributor checks use the tracked framework. The shared
-commands fetch the public SDK Tooling revision in [mise.toml](../mise.toml)
+Contributor checks use the tracked framework. The shared commands fetch the
+public SDK Tooling revision declared in [sdk-tooling.toml](../sdk-tooling.toml)
 on first use. SwiftPM and NuGet installation use the distributed SDK.
 
 Swift sources and tests live in `Sources/` and `Tests/`. See
@@ -122,9 +122,9 @@ Manual runs can select macOS, Windows or both.
 
 ## Maintainer distribution checks
 
-In [sdk-tooling.toml](../sdk-tooling.toml), `[checks]` describes the SDK's fixtures
-and documentation checks, and `[distribution]` lists the release checks for each
-platform. The [public SDK Tooling workflow](https://github.com/naviapps/sdk-tooling/actions/workflows/check-sdk-distribution.yml)
+In [sdk-tooling.toml](../sdk-tooling.toml), `[tooling]` pins the CLI, `[checks]`
+describes the SDK's fixtures, and `[distribution]` declares the release checks
+and NuGet package inputs. The [public SDK Tooling workflow](https://github.com/naviapps/sdk-tooling/actions/workflows/check-sdk-distribution.yml)
 verifies the native receipts and standalone Swift, Rust and C consumers. It
 packs the verified macOS and Windows native libraries in one NuGet package and
 uses the same package bytes for each independent .NET consumer. Dispatch it

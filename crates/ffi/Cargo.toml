@@ -11,6 +11,9 @@ rust-version.workspace = true
 module = "CConfigurationStorage"
 generated = true
 
+[package.metadata.xcframework]
+bundle-identifier = "com.naviapps.native.CConfigurationStorage"
+
 [lib]
 name = "configuration_storage"
 crate-type = ["cdylib"]

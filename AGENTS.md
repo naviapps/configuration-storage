@@ -10,7 +10,7 @@ publication, artifact builds, CI/service/VM lifecycle and consumer pins at repos
 scope. Preserve user data, unsaved edits, original recovery, human QA and sealed releases. No real
 customer/security/credential/sharing changes. Keep `make check` and public
 GitHub-hosted CI independent of private dependencies. Use the public SDK Tooling
-revision in `mise.toml` for shared checks and distribution validation. Use login:false
+revision in `sdk-tooling.toml` for shared checks and distribution validation. Use login:false
 and task-scoped tools. Maintain documentation and comments in English.
 
 Never seed over an unreadable, missing selected, foreign or newer store. Retain

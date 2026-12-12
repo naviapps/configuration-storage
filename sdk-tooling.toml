@@ -1,3 +1,6 @@
+[tooling]
+revision = "24a73afd725617317dce5f5c6cd1f5949d20fdd7"
+
 [[native.artifacts]]
 id = "sdk"
 symbol_prefix = "configuration_storage_"
@@ -38,7 +41,6 @@ commands = [
   [
     "sdk-tooling",
     "windows",
-    "--driver-prepares-headers",
     "-m",
     "distribution.verify_windows",
     "--native-only",
@@ -46,4 +48,8 @@ commands = [
 ]
 
 [distribution.nuget]
-native = true
+package_id = "NaviApps.ConfigurationStorage"
+project = "bindings/dotnet/src/NaviApps.ConfigurationStorage/NaviApps.ConfigurationStorage.csproj"
+nuget_config = "bindings/dotnet/NuGet.Config"
+readme = "bindings/dotnet/README.md"
+license = "LICENSE"
