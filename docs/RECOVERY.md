@@ -214,11 +214,11 @@ the store. Contention remains `busy`; an unsupported lock fails the operation.
 
 Reading copies the SQLite main/journal/WAL/SHM family into private temporary files.
 SQLite can recover the disposable copy; it never opens or changes the original
-family during inspection. The raw family is bounded to 256 MiB. The private copy
-is fingerprinted before SQLite opens it and checked against the source after
-inspection. A mismatch fails the inspection. Payloads retain the configured byte
-limit. Corruption, foreign ownership and unsupported formats remain separate
-errors. `snapshotCandidateMissing` denotes an absent candidate;
+family during inspection. Rust checks the 256 MiB raw-family limit before staging
+and while copying. The private copy is fingerprinted before SQLite opens it and
+checked against the source after inspection. A mismatch fails the inspection.
+Payloads retain the configured byte limit. Corruption, foreign ownership and
+unsupported formats remain separate errors. `snapshotCandidateMissing` denotes an absent candidate;
 `rawRecoveryLimitExceeded` denotes an excessive raw inspection family. Listing one
 bad file never validates it or prevents inspecting other managed candidates.
 Rollback journal footers naming a super-journal are refused before SQLite opens

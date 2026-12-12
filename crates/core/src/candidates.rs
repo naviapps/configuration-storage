@@ -200,6 +200,7 @@ impl ConfigurationStore {
             if !filesystem::exists(&path)? {
                 return Err(Failure::new(ErrorCode::SnapshotCandidateMissing));
             }
+            filesystem::check_raw_family_size(&path)?;
             let workspace = tempfile::Builder::new()
                 .prefix("configuration-inspection-")
                 .tempdir()?;
