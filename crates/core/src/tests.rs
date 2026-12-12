@@ -957,6 +957,40 @@ fn invalid_checkpoint_column_types_are_reconstructible_data_failures() {
 }
 
 #[test]
+fn verified_rows_require_unique_ownership_and_bounded_blob_payloads() {
+    let (directory, store) = setup();
+    store.save(None, b"small payload").unwrap();
+    let connection = rusqlite::Connection::open(selected(directory.path())).unwrap();
+    let oversized = vec![1; store.configuration().maximum_payload_bytes + 1];
+    connection
+        .execute(
+            "UPDATE store_state SET owner='foreign', payload=?1, digest=?2",
+            rusqlite::params![oversized, database::digest(&oversized)],
+        )
+        .unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA ignore_check_constraints=ON;
+             INSERT INTO store_state SELECT 2, owner, generation, payload, digest FROM store_state",
+        )
+        .unwrap();
+    assert_eq!(failure(store.load()).code, ErrorCode::InvalidStoredData);
+
+    connection
+        .execute("DELETE FROM store_state WHERE id=2", [])
+        .unwrap();
+    assert_eq!(failure(store.load()).code, ErrorCode::OwnerMismatch);
+
+    connection
+        .execute(
+            "UPDATE store_state SET owner=?1",
+            [&store.configuration().owner],
+        )
+        .unwrap();
+    assert_eq!(failure(store.load()).code, ErrorCode::InvalidStoredData);
+}
+
+#[test]
 fn malformed_checkpoint_selector_is_captured_before_reconstruction() {
     let (dir, store) = setup();
     let saved = store.save(None, b"verified primary").unwrap();

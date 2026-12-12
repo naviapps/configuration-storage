@@ -194,21 +194,23 @@ fn read<T, V>(
     {
         return Err(Failure::new(ErrorCode::InvalidStoredData));
     }
-    let count: i64 = connection.query_row("SELECT count(*) FROM store_state", [], |r| r.get(0))?;
-    if count != 1 {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
-    }
     // Compare ownership without materializing it. Limit UUID text to its longest
     // accepted representation (urn:uuid: plus a hyphenated UUID). Count characters
     // independently of the database encoding and reject NUL, which truncates length().
-    let mut envelope = connection.prepare(
+    // Return the payload only for the owned, bounded blob in the singleton row.
+    let mut statement = connection.prepare(
         "SELECT CASE WHEN typeof(owner)='text' THEN owner=?1 END,
                 CASE WHEN length(generation)<=45 AND instr(generation,char(0))=0 THEN generation END,
-                length(payload),
-                CASE WHEN length(digest)=64 AND instr(digest,char(0))=0 THEN digest END
-         FROM store_state WHERE id=1",
+                CASE WHEN length(digest)=64 AND instr(digest,char(0))=0 THEN digest END,
+                CASE WHEN typeof(owner)='text' AND owner=?1
+                          AND typeof(payload)='blob' AND length(payload)<=?2 THEN payload END
+         FROM store_state
+         WHERE id=1 AND NOT EXISTS (SELECT 1 FROM store_state WHERE id<>1)",
     )?;
-    let mut rows = envelope.query([&configuration.owner])?;
+    let mut rows = statement.query(params![
+        configuration.owner,
+        configuration.maximum_payload_bytes as i64
+    ])?;
     let row = rows
         .next()?
         .ok_or_else(|| Failure::new(ErrorCode::InvalidStoredData))?;
@@ -217,19 +219,11 @@ fn read<T, V>(
         Some(false) => return Err(Failure::new(ErrorCode::OwnerMismatch)),
         None => return Err(Failure::new(ErrorCode::InvalidStoredData)),
     }
-    let (nonce, size, checksum): (String, i64, String) = (row.get(1)?, row.get(2)?, row.get(3)?);
-    if Uuid::parse_str(&nonce).is_err()
-        || size < 0
-        || size as u64 > configuration.maximum_payload_bytes as u64
-    {
+    let (nonce, checksum): (String, String) = (row.get(1)?, row.get(2)?);
+    if Uuid::parse_str(&nonce).is_err() {
         return Err(Failure::new(ErrorCode::InvalidStoredData));
     }
-    let mut statement = connection.prepare("SELECT payload FROM store_state WHERE id=1")?;
-    let mut rows = statement.query([])?;
-    let row = rows
-        .next()?
-        .ok_or_else(|| Failure::new(ErrorCode::InvalidStoredData))?;
-    let ValueRef::Blob(payload) = row.get_ref(0)? else {
+    let ValueRef::Blob(payload) = row.get_ref(3)? else {
         return Err(Failure::new(ErrorCode::InvalidStoredData));
     };
     let verified = verify_payload(payload, &checksum)
