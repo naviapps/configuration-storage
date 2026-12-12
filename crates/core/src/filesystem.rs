@@ -454,12 +454,12 @@ pub(crate) fn preserve_family(path: &Path, root: &Path) -> Result<PathBuf, Failu
     let destination = parent.join(digest_hex(expected));
     if exists(&destination)? {
         existing_directory(&destination)?;
-        verify_family_copy(
-            path,
+        require_family_fingerprint(
             &destination.join(path.file_name().unwrap()),
             expected,
             ErrorCode::InvalidStoredData,
         )?;
+        require_family_revision(path, expected)?;
         // Finish publication durability even after an earlier process stopped
         // between renaming a complete capture and syncing its parent.
         sync_directory(&parent)?;
@@ -471,6 +471,7 @@ pub(crate) fn preserve_family(path: &Path, root: &Path) -> Result<PathBuf, Failu
         .tempdir_in(&parent)?;
     let result = staging.path();
     capture_verified_family(path, result, expected, true)?;
+    require_family_revision(path, expected)?;
     if exists(&destination)? {
         existing_directory(&destination)?;
         if family_fingerprint(&destination.join(path.file_name().unwrap()))? != expected {
@@ -502,7 +503,8 @@ pub(crate) fn check_raw_family_size(path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Copies a raw family and checks both views against an earlier observation.
+/// Checks that the private copy matches an earlier observation. The caller
+/// rechecks the source at its publication or readback boundary.
 pub(crate) fn capture_verified_family(
     path: &Path,
     directory: &Path,
@@ -514,27 +516,23 @@ pub(crate) fn capture_verified_family(
         sync_directory(directory)?;
     }
     let staged = directory.join(path.file_name().unwrap());
-    verify_family_copy(path, &staged, expected, ErrorCode::Busy)?;
+    require_family_fingerprint(&staged, expected, ErrorCode::Busy)?;
     Ok(staged)
 }
 
-fn verify_family_copy(
-    source: &Path,
-    copy: &Path,
+fn require_family_fingerprint(
+    path: &Path,
     expected: [u8; 32],
     invalid_copy: ErrorCode,
 ) -> Result<(), Failure> {
-    if family_fingerprint(copy)? != expected {
+    if family_fingerprint(path)? != expected {
         return Err(Failure::new(invalid_copy));
     }
-    require_family_revision(source, expected)
+    Ok(())
 }
 
 pub(crate) fn require_family_revision(path: &Path, expected: [u8; 32]) -> Result<(), Failure> {
-    if family_fingerprint(path)? != expected {
-        return Err(Failure::new(ErrorCode::Busy));
-    }
-    Ok(())
+    require_family_fingerprint(path, expected, ErrorCode::Busy)
 }
 
 pub(crate) fn copy_family_into(

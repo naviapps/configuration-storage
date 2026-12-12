@@ -54,7 +54,8 @@ fn source_failure(path: &Path, expected: Option<[u8; 32]>, error: Failure) -> Fa
         if matches!(filesystem::exists(path), Ok(false)) {
             return Failure::new(ErrorCode::SnapshotCandidateMissing);
         }
-        if let Some(expected) = expected
+        if error.code == ErrorCode::IoFailure
+            && let Some(expected) = expected
             && filesystem::family_fingerprint(path).is_ok_and(|current| current != expected)
         {
             return Failure::new(ErrorCode::Busy);
@@ -213,6 +214,8 @@ impl ConfigurationStore {
                 &self.configuration,
                 database::SnapshotRead::InspectionCopy,
             );
+            // The private copy already matched expected. Check the source once,
+            // after SQLite has finished with the disposable family.
             filesystem::require_family_revision(&path, expected)?;
             Ok(SnapshotCandidate {
                 id: id.to_owned(),
@@ -247,9 +250,13 @@ mod tests {
             source_failure(&path, Some(expected), Failure::new(ErrorCode::IoFailure)).code,
             ErrorCode::Busy
         );
+        assert_eq!(
+            source_failure(&path, Some(expected), Failure::new(ErrorCode::Busy)).code,
+            ErrorCode::Busy
+        );
         fs::remove_file(&path).unwrap();
         assert_eq!(
-            source_failure(&path, Some(expected), Failure::new(ErrorCode::IoFailure)).code,
+            source_failure(&path, Some(expected), Failure::new(ErrorCode::Busy)).code,
             ErrorCode::SnapshotCandidateMissing
         );
         assert_eq!(
