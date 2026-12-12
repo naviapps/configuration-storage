@@ -32,6 +32,18 @@ Contributor checks use the tracked framework. The shared commands fetch the
 public SDK Tooling revision declared in [sdk-tooling.toml](../sdk-tooling.toml)
 on first use. SwiftPM and NuGet installation use the distributed SDK.
 
+For a source checkout without a matching framework, prepare the native inputs
+before opening a SwiftPM or Xcode project that uses it:
+
+```sh
+mise exec -- rustup target add aarch64-apple-darwin x86_64-apple-darwin
+mise exec -- cargo fetch --locked
+mise exec -- make prepare-native
+```
+
+`prepare-native` reuses a verified framework and otherwise builds it through the
+pinned SDK Tooling. Run `make check` afterward to validate the source checkout.
+
 Swift sources and tests live in `Sources/` and `Tests/`. See
 [Swift usage](../README.md#explicit-writes) for the public API. Rust crates live in
 `crates/`, with C ABI tests in `crates/ffi/tests/c/`. .NET projects use
@@ -50,6 +62,7 @@ Run Make targets through `mise exec --` so their recipes use the pinned tools.
 | `make check-distribution`       | Distribution fixture tests, native verification, C/.NET/NuGet checks and installed Rust/C clients       | Yes            |
 | `make lint`                     | Owned source format/lint, workflow checks and managed whitespace                                        | No             |
 | `make lint-rust`                | Rust workspace Clippy, locked/offline                                                                   | No             |
+| `make prepare-native`           | Reuse a verified macOS framework or build it from the local source                                      | No             |
 | `make native-verify`            | Source/artifact receipt, notices, exports and platform verification                                     | No             |
 | `make check-rust`               | Rust workspace library and test compilation, locked/offline                                             | No             |
 | `make check-swift`              | Strict Swift library and test compilation against the tracked framework                                 | No             |

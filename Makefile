@@ -5,7 +5,7 @@ SWIFT_FLAGS := -Xswiftc -warnings-as-errors
 
 .DEFAULT_GOAL := check
 .PHONY: help check check-source check-distribution check-fast check-rust check-swift \
-	acceptance native native-verify check-header generate-header lint lint-rust format \
+	acceptance native prepare-native native-verify check-header generate-header lint lint-rust format \
 	test test-rust test-managed test-distribution-tools test-consumer \
 	test-installed-consumers test-c test-bindings test-native-bindings clean
 
@@ -56,6 +56,11 @@ acceptance: check check-distribution
 
 native:
 	$(SDK_TOOLING) xcframework
+
+prepare-native:
+	@if ! [ -f Artifacts/native-build.json ] || ! $(SDK_TOOLING) xcframework --verify; then \
+		$(SDK_TOOLING) xcframework; \
+	fi
 
 generate-header:
 	$(SDK_TOOLING) c-headers generate
