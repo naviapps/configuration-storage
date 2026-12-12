@@ -1,0 +1,25 @@
+[package]
+name = "configuration-storage-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[package.metadata.c-bindings]
+module = "CConfigurationStorage"
+generated = true
+
+[lib]
+name = "configuration_storage"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+configuration-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
