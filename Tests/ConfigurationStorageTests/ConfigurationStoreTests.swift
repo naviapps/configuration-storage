@@ -81,6 +81,20 @@ final class ConfigurationStoreTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.directory.path))
   }
 
+  func testCancelledGenerationOnlySaveDoesNotCreateTheStore() async throws {
+    let fixture = try Fixture(base: makeTemporaryDirectory())
+    let store = fixture.store()
+    let operation = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try await store.saveGeneration(expectedGeneration: nil, payload: Data([0, 255]))
+    }
+    do {
+      _ = try await operation.value
+      XCTFail("Cancelled save must stop before native entry.")
+    } catch is CancellationError {}
+    XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.directory.path))
+  }
+
   func testOpeningExistingLeavesMissingParentsUntouchedAndRetriesAfterCreation() async throws {
     let fixture = try Fixture(base: makeTemporaryDirectory())
     let directory = fixture.directory.appendingPathComponent("nested", isDirectory: true)

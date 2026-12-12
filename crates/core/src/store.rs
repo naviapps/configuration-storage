@@ -282,6 +282,16 @@ impl ConfigurationStore {
         expected_generation: Option<&str>,
         payload: &[u8],
     ) -> Result<Snapshot, Failure> {
+        let generation = self.save_generation(expected_generation, payload)?;
+        Ok(database::snapshot(generation, payload))
+    }
+
+    /// Atomically save bytes and return the committed generation to the caller.
+    pub fn save_generation(
+        &self,
+        expected_generation: Option<&str>,
+        payload: &[u8],
+    ) -> Result<String, Failure> {
         self.validate_payload_size(payload)?;
         if expected_generation.is_some_and(|value| {
             value.len() != 64
@@ -292,10 +302,10 @@ impl ConfigurationStore {
             return Err(Failure::new(ErrorCode::InvalidConfiguration));
         }
         let _lease = self.lock()?;
-        let generation = if let Some(path) = self.selected()? {
+        if let Some(path) = self.selected()? {
             self.with_preserved_family(&path, || {
                 database::update(&path, &self.configuration, expected_generation, payload)
-            })?
+            })
         } else {
             if expected_generation.is_some() {
                 return Err(Failure::new(ErrorCode::Conflict));
@@ -313,9 +323,8 @@ impl ConfigurationStore {
                     }
                     Ok(())
                 },
-            )?
-        };
-        Ok(database::snapshot(generation, payload))
+            )
+        }
     }
     fn backup_path(&self) -> Result<PathBuf, Failure> {
         self.backup_path_at(self.root())

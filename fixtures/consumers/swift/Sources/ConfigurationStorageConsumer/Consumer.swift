@@ -30,14 +30,12 @@ struct ConfigurationStorageConsumer {
     try require(initial.generation == nil && initial.payload == nil, "The owned store is not empty")
 
     let bytes = Data([0, 255, 128, 0])
-    let original = try await writer.save(expectedGeneration: nil, payload: bytes)
-    guard let generation = original.generation else {
-      throw AcceptanceFailure(message: "The native save did not return a generation")
-    }
+    let generation = try await writer.saveGeneration(expectedGeneration: nil, payload: bytes)
     let reopened = try await ConfigurationStore.openExisting(configuration: configuration)
     let loaded = try await reopened.load()
     try require(
-      loaded == original && loaded.payload == bytes, "Native round trip changed the bytes")
+      loaded.generation == generation && loaded.payload == bytes,
+      "Native round trip changed the bytes or generation")
 
     let preparation = try await writer.prepareBackup(expectedGeneration: generation)
     let backup = try await writer.createBackup(
@@ -62,7 +60,7 @@ struct ConfigurationStorageConsumer {
         && observed.payload == Data(),
       "The writer did not observe the initialized empty snapshot")
     do {
-      _ = try await writer.save(expectedGeneration: generation, payload: Data([2]))
+      _ = try await writer.saveGeneration(expectedGeneration: generation, payload: Data([2]))
       throw AcceptanceFailure(message: "A stale generation replaced the newer snapshot")
     } catch let error as ConfigurationStorageError {
       try require(error.code == .conflict, "Stale rejection lost its public conflict error")

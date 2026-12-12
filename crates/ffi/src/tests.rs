@@ -194,6 +194,42 @@ fn store_requests_keep_metadata_and_payload_separate_and_preserve_empty_bytes() 
 }
 
 #[test]
+fn generation_only_save_returns_the_committed_generation_as_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = open(directory.path(), 4);
+    let load = r#"{"command":"load"}"#;
+    let payload = [0, 255, 128, 0];
+    let initial = r#"{"command":"saveGeneration","expectedGeneration":null}"#;
+    let (code, generation, bytes) = call(&store, initial, Some(&payload));
+    assert_eq!(code, 0);
+    assert!(generation.is_string());
+    assert!(bytes.is_none());
+    assert_eq!(
+        call(&store, load, None),
+        (0, json!({"generation": generation}), Some(payload.to_vec()))
+    );
+
+    let update = json!({"command": "saveGeneration", "expectedGeneration": generation}).to_string();
+    assert_eq!(
+        call(&store, &update, Some(&payload)),
+        (0, generation.clone(), None)
+    );
+    let (code, empty_generation, bytes) = call(&store, &update, None);
+    assert_eq!(code, 0);
+    assert!(empty_generation.is_string());
+    assert_ne!(empty_generation, generation);
+    assert!(bytes.is_none());
+    assert_eq!(
+        call(&store, &update, Some(&payload)),
+        (1, json!({"code": "conflict"}), None)
+    );
+    assert_eq!(
+        call(&store, load, None),
+        (0, json!({"generation": empty_generation}), Some(Vec::new()))
+    );
+}
+
+#[test]
 fn malformed_or_oversize_requests_leave_the_store_uninitialized() {
     let directory = tempfile::tempdir().unwrap();
     let store = open(directory.path(), 1);
@@ -201,6 +237,7 @@ fn malformed_or_oversize_requests_leave_the_store_uninitialized() {
     for (request, payload) in [
         (r#"{"command":"save","payload":null}"#, None),
         (r#"{"command":"save","payload":"AA=="}"#, None),
+        (r#"{"command":"saveGeneration","payload":null}"#, None),
         (r#"{"command":"load","payload":"AA=="}"#, None),
         (r#"{"command":"readBackup","payload":null}"#, None),
         (r#"{"command":"prepareRestore","payload":"AA=="}"#, None),
@@ -215,6 +252,10 @@ fn malformed_or_oversize_requests_leave_the_store_uninitialized() {
         (r#"{"command":"load"}"#, Some(&[0][..])),
         (
             r#"{"command":"save","expectedGeneration":null}"#,
+            Some(&[0, 1][..]),
+        ),
+        (
+            r#"{"command":"saveGeneration","expectedGeneration":null}"#,
             Some(&[0, 1][..]),
         ),
         (r#"{"command":"prepareRestore"}"#, Some(&[0, 1][..])),

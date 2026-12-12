@@ -76,6 +76,8 @@ zero bytes represent an initialized empty payload. The borrowed result view
 `configuration_storage_result_view_v14` uses a null payload pointer for absent bytes
 and a non-null pointer with length zero for empty bytes. Copy retained data before
 destroying its result owner. Update the C header, library and bindings together.
+Use `saveGeneration` with the same inputs as `save` to receive only the committed
+generation as a JSON string.
 
 ## Install from .NET
 
@@ -118,6 +120,10 @@ let saved = try await store.save(
   expectedGeneration: editingBase.generation,
   payload: encodedDraft)
 ```
+
+Call `saveGeneration(expectedGeneration:payload:)` when retaining the encoded
+draft locally. It performs the same transaction and returns the committed
+generation. The Rust equivalent is `ConfigurationStore::save_generation`.
 
 Construction performs no I/O. The first actor operation validates the configuration
 and opens the store. Use an absolute file URL without `..` components. Store and

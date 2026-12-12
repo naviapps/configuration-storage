@@ -86,6 +86,15 @@ public actor ConfigurationStore {
     try perform(.save(expectedGeneration: expectedGeneration, payload: payload))
   }
 
+  /// Atomically saves opaque bytes and returns the committed generation.
+  /// Use this when the caller already retains the payload. Pass `nil` only to initialize a store.
+  public func saveGeneration(expectedGeneration: String?, payload: Data) throws -> String {
+    let generation: String = try perform(
+      .save(expectedGeneration: expectedGeneration, payload: payload, generationOnly: true))
+    guard !generation.isEmpty else { throw ConfigurationStorageError(.invalidNativeResponse) }
+    return generation
+  }
+
   /// Holds the selected backup, or its absence, and both raw identities under the root lease.
   /// The host must validate any returned backup payload before approving its replacement.
   /// A stale primary generation fails with `conflict`; preparation never rotates a backup.

@@ -247,6 +247,9 @@ enum Command<'a> {
     Save {
         expected_generation: Option<CommandText<'a>>,
     },
+    SaveGeneration {
+        expected_generation: Option<CommandText<'a>>,
+    },
     ListSnapshotCandidates {
         limit: usize,
         after: Option<CommandText<'a>>,
@@ -279,10 +282,14 @@ enum Command<'a> {
     },
 }
 /// Dispatches UTF-8 JSON metadata (up to 1 MiB) with a separate opaque payload.
-/// Omit `payload` from all JSON objects. Only `save`, `prepareRestore` and
-/// `restoreSnapshot` take a payload buffer, and either pointer value with
-/// length zero represents empty bytes. Other requests require null/zero.
+/// Omit `payload` from all JSON objects. The `save`, `saveGeneration`,
+/// `prepareRestore` and `restoreSnapshot` commands take a payload buffer.
+/// Either pointer value with length zero represents empty bytes. Other
+/// requests require null/zero.
 /// Root contention returns `busy`; a committed write survives cancellation.
+///
+/// `saveGeneration` takes the same request fields as `save` and returns only
+/// the committed generation as a JSON string.
 ///
 /// `prepareBackup` with `expectedGeneration` returns the optional `backup` and its `token`.
 /// Validate the exact opaque backup payload, then call `createBackup` with that
@@ -310,7 +317,10 @@ pub unsafe extern "C" fn configuration_storage_store_request(
         let caller_payload = InputPayload(payload, payload_length);
         let payload = if matches!(
             command,
-            Command::Save { .. } | Command::PrepareRestore {} | Command::RestoreSnapshot { .. }
+            Command::Save { .. }
+                | Command::SaveGeneration { .. }
+                | Command::PrepareRestore {}
+                | Command::RestoreSnapshot { .. }
         ) {
             unsafe { caller_payload.bounded(store.0.configuration().maximum_payload_bytes)? }
         } else {
@@ -323,6 +333,13 @@ pub unsafe extern "C" fn configuration_storage_store_request(
             Command::Save {
                 expected_generation,
             } => snapshot_parts(store.0.save(expected_generation.as_deref(), payload)?).encode(),
+            Command::SaveGeneration {
+                expected_generation,
+            } => encode_response(
+                store
+                    .0
+                    .save_generation(expected_generation.as_deref(), payload)?,
+            ),
             Command::ListSnapshotCandidates {
                 limit,
                 after,

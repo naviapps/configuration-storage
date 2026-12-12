@@ -220,7 +220,7 @@ enum StorageCommand: Encodable {
   case listSnapshotCandidates(
     limit: Int, after: String?, source: ConfigurationSnapshotCandidateSource?)
   case readSnapshotCandidate(id: String)
-  case save(expectedGeneration: String?, payload: Data)
+  case save(expectedGeneration: String?, payload: Data, generationOnly: Bool = false)
   case prepareBackup(expectedGeneration: String)
   case createBackup(expectedGeneration: String, token: String)
   case prepareBackupRebuild(expectedGeneration: String)
@@ -236,7 +236,7 @@ enum StorageCommand: Encodable {
 
   var payload: Data? {
     switch self {
-    case .save(_, let payload), .prepareRestore(let payload), .restoreSnapshot(let payload, _):
+    case .save(_, let payload, _), .prepareRestore(let payload), .restoreSnapshot(let payload, _):
       payload
     default:
       nil
@@ -256,8 +256,8 @@ enum StorageCommand: Encodable {
     case .readSnapshotCandidate(let id):
       try container.encode("readSnapshotCandidate", forKey: .command)
       try container.encode(id, forKey: .id)
-    case .save(let expectedGeneration, _):
-      try container.encode("save", forKey: .command)
+    case .save(let expectedGeneration, _, let generationOnly):
+      try container.encode(generationOnly ? "saveGeneration" : "save", forKey: .command)
       try container.encode(expectedGeneration, forKey: .expectedGeneration)
     case .prepareBackup(let expectedGeneration):
       try container.encode("prepareBackup", forKey: .command)

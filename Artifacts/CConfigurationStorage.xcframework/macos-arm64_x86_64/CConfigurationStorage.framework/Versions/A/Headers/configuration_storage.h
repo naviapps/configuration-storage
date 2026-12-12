@@ -59,10 +59,14 @@ struct ConfigurationStorageStore *configuration_storage_store_open_existing(cons
                                                                             struct ConfigurationStorageResult **error);
 
 // Dispatches UTF-8 JSON metadata (up to 1 MiB) with a separate opaque payload.
-// Omit `payload` from all JSON objects. Only `save`, `prepareRestore` and
-// `restoreSnapshot` take a payload buffer, and either pointer value with
-// length zero represents empty bytes. Other requests require null/zero.
+// Omit `payload` from all JSON objects. The `save`, `saveGeneration`,
+// `prepareRestore` and `restoreSnapshot` commands take a payload buffer.
+// Either pointer value with length zero represents empty bytes. Other
+// requests require null/zero.
 // Root contention returns `busy`; a committed write survives cancellation.
+//
+// `saveGeneration` takes the same request fields as `save` and returns only
+// the committed generation as a JSON string.
 //
 // `prepareBackup` with `expectedGeneration` returns the optional `backup` and its `token`.
 // Validate the exact opaque backup payload, then call `createBackup` with that
