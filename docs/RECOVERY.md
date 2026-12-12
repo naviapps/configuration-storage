@@ -38,6 +38,9 @@ Prepare and validate again before retrying. Preparation leaves the checkpoint
 and host editing baseline unchanged.
 Library upgrades can invalidate outstanding review tokens.
 
+Creating a checkpoint writes a clean SQLite database from the verified source
+row. It retains the exact payload and editing generation and omits unused pages.
+
 The backup's own token authorizes restoration. Reading a backup verifies a
 private copy and rechecks the current raw selection, including its marker
 and SQLite family, before returning a token bound to both. This can succeed

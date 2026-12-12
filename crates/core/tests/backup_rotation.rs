@@ -45,6 +45,46 @@ fn replace_payload(path: &Path, payload: &[u8]) {
 }
 
 #[test]
+fn checkpoints_keep_the_verified_row_without_copying_unused_pages() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let store = ConfigurationStore::open(Configuration {
+        directory: root.to_owned(),
+        owner: "rotation.tests".into(),
+        maximum_payload_bytes: 1024 * 1024,
+    })
+    .unwrap();
+    let initial = store.save(None, &vec![23; 1024 * 1024]).unwrap();
+    store
+        .save(initial.generation.as_deref(), b"small snapshot")
+        .unwrap();
+    let primary = primary_path(root);
+    let connection = rusqlite::Connection::open(&primary).unwrap();
+    let unused_pages: i64 = connection
+        .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+        .unwrap();
+    assert!(unused_pages > 0);
+    let nonce: String = connection
+        .query_row("SELECT generation FROM store_state", [], |row| row.get(0))
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE store_state SET generation=?1",
+            [format!("urn:uuid:{nonce}")],
+        )
+        .unwrap();
+    drop(connection);
+    let source_bytes = fs::read(&primary).unwrap();
+    let current = store.load().unwrap();
+
+    let saved = checkpoint(&store, current.generation.as_deref().unwrap());
+    assert_eq!(saved.snapshot, current);
+    assert_eq!(store.read_backup().unwrap(), saved);
+    assert_eq!(fs::read(&primary).unwrap(), source_bytes);
+    assert!(fs::metadata(backup_path(root)).unwrap().len() < source_bytes.len() as u64);
+}
+
+#[test]
 fn selected_backup_observations_keep_exact_fractional_file_dates() {
     use std::time::{Duration, UNIX_EPOCH};
 

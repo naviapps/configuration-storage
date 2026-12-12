@@ -1,7 +1,7 @@
 use crate::{
     BackupPreparation, BackupSnapshot, Configuration, ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES,
     Snapshot,
-    database::{self, SnapshotRead, VerifiedSnapshot},
+    database::{self, SnapshotRead, VerifiedRow, VerifiedSnapshot},
     digest_hex,
     filesystem::{
         self, ACTIVE_BACKUP, ACTIVE_GENERATION, BACKUPS, GENERATIONS, LEGACY_BACKUP_FILE,
@@ -377,7 +377,7 @@ impl ConfigurationStore {
         if !matches {
             return Err(Failure::new(ErrorCode::Conflict));
         }
-        Ok(self.backup_snapshot(current.snapshot, modified_at, &revision))
+        Ok(self.backup_snapshot(current.into_snapshot(), modified_at, &revision))
     }
     fn read_backup_projected<T>(
         &self,
@@ -459,7 +459,7 @@ impl ConfigurationStore {
     /// editing baseline, replaces a checkpoint or interprets either payload.
     pub fn prepare_backup(&self, expected_generation: &str) -> Result<BackupPreparation, Failure> {
         let _lease = self.lock()?;
-        self.backup_source(expected_generation, |_, _, _| ())?;
+        self.backup_source(expected_generation, |_| ())?;
         let revision = self.backup_revision()?;
         let token = self.backup_token(BackupPurpose::Rotate, expected_generation, &revision);
         #[cfg(test)]
@@ -516,7 +516,7 @@ impl ConfigurationStore {
             &captured,
             &self.configuration,
             current.map_or(SnapshotRead::VerifiedReadOnly, SnapshotRead::CheckpointOf),
-            |generation, payload, _, matches| Ok(project(generation, payload, matches)),
+            |row, matches| Ok(project(row.generation, row.payload, matches)),
         )
         .map_err(|error| self.preserve_error(error, &path, None))?;
         let modified_at = filesystem::modification_time(&fs::metadata(&path)?)?;
@@ -566,7 +566,7 @@ impl ConfigurationStore {
         }
         #[cfg(test)]
         tests::phase(tests::Phase::RotationAdmitted);
-        let (source, current) = self.backup_source(expected_generation, VerifiedSnapshot::new)?;
+        let current = self.backup_source(expected_generation, |row| row.into_owned())?;
         // The comparison and replacement path must use the same captured raw
         // revision. Re-resolving a live selector after review could
         // retain path B while an A -> B -> A selector change passes validation.
@@ -579,19 +579,19 @@ impl ConfigurationStore {
                 #[cfg(test)]
                 tests::phase(tests::Phase::BeforeRotationPublication);
                 self.require_backup_revision(&revision, None)?;
-                return Ok(self.backup_snapshot(current.snapshot, modified_at, &revision));
+                return Ok(self.backup_snapshot(current.into_snapshot(), modified_at, &revision));
             }
             Some((false, _)) => Some(captured.path),
             None => None,
         };
-        self.publish_backup(&source, current, replace.as_deref(), &revision)
+        self.publish_backup(current, replace.as_deref(), &revision)
     }
 
     fn backup_source<T>(
         &self,
         expected_generation: &str,
-        project: impl FnOnce(String, &[u8], &str) -> T,
-    ) -> Result<(PathBuf, T), Failure> {
+        project: impl FnOnce(VerifiedRow<'_>) -> T,
+    ) -> Result<T, Failure> {
         let source = self
             .selected()?
             .ok_or_else(|| Failure::new(ErrorCode::NotInitialized))?;
@@ -600,19 +600,14 @@ impl ConfigurationStore {
                 &source,
                 &self.configuration,
                 SnapshotRead::VerifiedReadOnly,
-                |generation, payload, checksum, _| {
-                    Ok((generation == expected_generation)
-                        .then(|| project(generation, payload, checksum)))
-                },
+                |row, _| Ok((row.generation == expected_generation).then(|| project(row))),
             )
         })?;
-        let current = current.ok_or_else(|| Failure::new(ErrorCode::Conflict))?;
-        Ok((source, current))
+        current.ok_or_else(|| Failure::new(ErrorCode::Conflict))
     }
 
     fn publish_backup(
         &self,
-        source: &Path,
         current: VerifiedSnapshot,
         replace: Option<&Path>,
         revision: &BackupRevision,
@@ -622,15 +617,13 @@ impl ConfigurationStore {
         let temporary = tempfile::Builder::new()
             .prefix(".backup-")
             .make_in(self.root(), filesystem::private_new_file)?;
-        let (file, temporary) = temporary.into_parts();
-        file.sync_all()?;
-        drop(file);
-        database::copy(source, &temporary)?;
+        let temporary = temporary.into_temp_path();
+        database::initialize_checkpoint(&temporary, &self.configuration, &current)?;
         let matches_current = database::with_snapshot(
             &temporary,
             &self.configuration,
             SnapshotRead::CheckpointOf(&current),
-            |_, _, _, matches| Ok(matches),
+            |_, matches| Ok(matches),
         )?;
         if !matches_current {
             return Err(Failure::new(ErrorCode::Conflict));
@@ -718,7 +711,7 @@ impl ConfigurationStore {
             &captured,
             &self.configuration,
             SnapshotRead::InspectionCopy,
-            |_, _, _, _| Ok(()),
+            |_, _| Ok(()),
         ) {
             Ok(_) => Ok(()),
             Err(error) if error.code == ErrorCode::InvalidStoredData => Ok(()),
@@ -730,7 +723,7 @@ impl ConfigurationStore {
     /// This does not grant editing permission or replace any retained backup family.
     pub fn prepare_backup_rebuild(&self, expected_generation: &str) -> Result<String, Failure> {
         let _lease = self.lock()?;
-        self.backup_source(expected_generation, |_, _, _| ())?;
+        self.backup_source(expected_generation, |_| ())?;
         let revision = self.backup_revision()?;
         #[cfg(test)]
         tests::phase(tests::Phase::ReconstructionAdmitted);
@@ -753,7 +746,7 @@ impl ConfigurationStore {
         }
         #[cfg(test)]
         tests::phase(tests::Phase::ReconstructionAdmitted);
-        let (source, current) = self.backup_source(expected_generation, VerifiedSnapshot::new)?;
+        let current = self.backup_source(expected_generation, |row| row.into_owned())?;
         self.review_backup_for_rebuild(&revision)?;
         if let filesystem::BackupSelection::DamagedMarker(digest) = &revision.backup.selection {
             let marker = self.root().join(ACTIVE_BACKUP);
@@ -767,7 +760,7 @@ impl ConfigurationStore {
                 ErrorCode::BackupChanged,
             )?;
         }
-        self.publish_backup(&source, current, None, &revision)
+        self.publish_backup(current, None, &revision)
     }
     /// Binds host-validated caller bytes to the current raw selection, including damage.
     /// This does not advance an editing baseline or permit a later changed payload.
