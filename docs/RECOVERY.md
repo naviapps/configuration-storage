@@ -5,9 +5,8 @@ validates the opaque payload, decides when recovery is appropriate, and
 obtains approval before writing. Keep existing data and pending in-memory
 edits through that decision.
 
-See the [SDK overview](../README.md) for store setup and the
-[.NET guide](../bindings/dotnet/README.md#backup-review-and-restoration)
-for managed method names and typed failures. Examples below use Swift.
+See the [SDK overview](../README.md) for store setup.
+Examples below use Swift.
 
 ## Backup validation and restore
 
@@ -144,7 +143,6 @@ a lossy path or aborts while encoding that failure.
 
 `unsupportedFormatVersion` identifies an unsupported stored SQLite format;
 `unsupportedABIVersion` identifies an incompatible native ABI before the store opens.
-.NET uses `UnsupportedFormatVersion` and `UnsupportedAbiVersion` respectively.
 Native ABI 15 applies to the store and independent recovery-copy commands.
 Store and recovery requests pass payload bytes separately from JSON metadata.
 Update native libraries and bindings together. The SQLite and portable recovery-copy

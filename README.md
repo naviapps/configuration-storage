@@ -3,23 +3,26 @@
 Opaque, transactional configuration snapshots backed by a Rust engine and a synchronous C ABI.
 The Swift product and module are `ConfigurationStorage`; its native framework is
 `CConfigurationStorage.xcframework`. Swift requires Swift 6.3 and macOS 26 or later.
-The Swift and .NET bindings require native ABI 15.
+The Swift binding requires native ABI 15.
 
 ## Documentation
 
 - [Swift usage](#explicit-writes).
 - [Backup and recovery](docs/RECOVERY.md): checkpoint review, retained snapshots,
   raw recovery evidence and the portable-copy format.
-- [.NET guide](bindings/dotnet/README.md): installation, managed ownership and typed errors.
 - [Development](docs/development.md): first local test, contributor setup and
   distribution checks.
 
 ## Install with Swift Package Manager
 
-In an ordinary Swift executable or app package, add the repository at an immutable
-published revision and select the production product. Replace
-`<FULL_PUBLISHED_COMMIT_SHA>` below with the complete 40-character commit SHA of
-the published SDK revision you have reviewed; it is a placeholder, not a branch or tag.
+Check out a reviewed SDK revision locally. Follow the
+[dependency setup](docs/development.md#setup-and-source-layout), then run
+`mise exec -- make prepare-native` in the SDK checkout. SwiftPM uses the
+generated XCFramework under `Artifacts/`.
+
+In the consumer's `Package.swift`, add the checkout as a local dependency
+and select the `ConfigurationStorage` product. The example assumes the
+two checkouts are siblings.
 
 ```swift
 // swift-tools-version: 6.3
@@ -29,9 +32,7 @@ let package = Package(
   name: "StorageClient",
   platforms: [.macOS(.v26)],
   dependencies: [
-    .package(
-      url: "https://github.com/naviapps/configuration-storage.git",
-      revision: "<FULL_PUBLISHED_COMMIT_SHA>"),
+    .package(path: "../configuration-storage"),
   ],
   targets: [
     .executableTarget(
@@ -43,15 +44,18 @@ let package = Package(
 )
 ```
 
-Place your Swift source in `Sources/StorageClient/`, import `ConfigurationStorage`,
-and run `swift build` from your package root with Swift 6.3 or newer on macOS 26 or later.
-SwiftPM consumes the tracked native framework without developer tooling, a Rust
-installation or a native rebuild.
+Import `ConfigurationStorage` from `Sources/StorageClient/` and run
+`swift build` from the consumer checkout.
+
+Clients using a direct SwiftPM Git dependency or the .NET library can keep
+using the published revision `8f4b275196f2de390c000b8505320cc710726bd9`.
+See its [SwiftPM guide](https://github.com/naviapps/configuration-storage/blob/8f4b275196f2de390c000b8505320cc710726bd9/README.md#install-with-swift-package-manager)
+and [.NET guide](https://github.com/naviapps/configuration-storage/blob/8f4b275196f2de390c000b8505320cc710726bd9/bindings/dotnet/README.md#install).
 
 ## Install from Rust or C
 
-A Rust package can depend on the public storage crate at the same immutable Git
-revision. Replace `<FULL_PUBLISHED_COMMIT_SHA>` with the complete published SHA:
+A Rust package can depend on the public storage crate at a reviewed Git
+revision. Replace `<FULL_PUBLISHED_COMMIT_SHA>` with its full commit SHA.
 
 ```toml
 [dependencies]
@@ -60,13 +64,16 @@ configuration-storage = { git = "https://github.com/naviapps/configuration-stora
 
 The Rust crate builds bundled SQLite and needs a C toolchain for its target.
 
-A macOS C program installs `CConfigurationStorage.framework` from the universal
-slice of `Artifacts/CConfigurationStorage.xcframework` with its retained notices.
+For a macOS C client, run `mise exec -- make prepare-native` in the SDK checkout.
+Copy `CConfigurationStorage.framework` from the universal slice of
+`Artifacts/CConfigurationStorage.xcframework` with its retained notices.
 Include `<CConfigurationStorage/configuration_storage.h>` and link
 `-framework CConfigurationStorage` with `-F` and a runtime search path pointing to
 the installed framework's parent directory. The C client does not need Rust or
 the SDK source checkout. Public C types use the full `ConfigurationStorage` prefix,
 including `ConfigurationStorageStore` and `ConfigurationStorageResultView`.
+For Windows x64, use the matching DLL, import library and C header from the
+[Windows C build](docs/development.md#windows-x64-c-build-and-acceptance).
 
 Compare `configuration_storage_abi_version()` with the header version before opening a
 store. ABI 15 uses `configuration_storage_store_request` and
@@ -79,17 +86,6 @@ destroying its result owner. Update the C header, library and bindings together.
 Use `saveGeneration` with the same inputs as `save` to receive only the committed
 generation as a JSON string. ABI 15 removes the client save queue. Schedule and
 coalesce saves in the host.
-
-## Install from .NET
-
-The `NaviApps.ConfigurationStorage` NuGet package supports .NET 10 on macOS 26
-or later and x64 .NET on Windows 11, including x64 processes on Windows ARM64.
-Obtain the combined package from the [distribution workflow](https://github.com/naviapps/sdk-tooling/actions/workflows/check-sdk-distribution.yml)
-at the source revision you reviewed. The [.NET installation guide](bindings/dotnet/README.md#install)
-shows how to restore that package from a local source with a fresh cache.
-
-The combined package carries `osx-arm64`, `osx-x64` and `win-x64`. .NET selects
-the native library for the process.
 
 ## Responsibility
 
@@ -138,13 +134,11 @@ and an open handle keeps the resolved root if an alias changes. The managed root
 its subdirectories and files reject symbolic links. Payload limits default to
 16 MiB and accept 1 byte through 64 MiB. Oversized save and restore requests fail
 before encoding or opening a lazy store.
-The .NET equivalents are `ConfigurationStore.CreateLazy` and
-`ConfigurationStore.CreateLazyExisting`.
 
 To require an existing owned store, use `ConfigurationStore(openingExisting: configuration)`.
 To check admission immediately, await `ConfigurationStore.openExisting(configuration:)`.
 That method corresponds to Rust `ConfigurationStore::open_existing`, C
-`configuration_storage_store_open_existing` and .NET `ConfigurationStore.OpenExistingAsync`.
+`configuration_storage_store_open_existing`.
 Only an absent root returns `storeMissing`; an unclaimed or foreign root returns
 `ownerMismatch`. This mode never creates a root or lock. Opening checks ownership
 and locking; snapshot validation happens during subsequent operations.

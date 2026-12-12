@@ -1,5 +1,5 @@
 [tooling]
-revision = "24a73afd725617317dce5f5c6cd1f5949d20fdd7"
+revision = "7b44c065540638a0e67516fe9277bb5252b643fe"
 
 [[native.artifacts]]
 id = "sdk"
@@ -18,38 +18,19 @@ rust_packages = ["configuration-storage"]
 framework = "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework"
 header = "configuration_storage.h"
 
-[checks.windows_bindings]
-packages = ["configuration-storage-ffi"]
-projects = ["bindings/dotnet/tests/ConfigurationStorage.Tests/ConfigurationStorage.Tests.csproj"]
-arguments = ["--native"]
-
-[checks.nuget]
-package_id = "NaviApps.ConfigurationStorage"
-fixtures = ["fixtures/consumers/dotnet/Program.cs"]
-windows_x64 = true
+[checks.bindings]
+abi_fixture = "crates/ffi/tests/c/abi.c"
 
 [distribution.macos]
 commands = [
-  ["xcrun", "swift", "--version"],
-  ["make", "test-distribution-tools", "test-native-bindings", "test-installed-consumers"],
+  ["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"],
+  ["cargo", "fetch", "--locked"],
+  ["make", "check-distribution"],
 ]
 
 [distribution.windows]
 commands = [
   ["rustup", "install", "--no-self-update"],
-  ["sdk-tooling", "python", "-m", "unittest", "discover", "-s", "distribution/tests"],
-  [
-    "sdk-tooling",
-    "windows",
-    "-m",
-    "distribution.verify_windows",
-    "--native-only",
-  ],
+  ["cargo", "test", "--workspace", "--locked", "--target", "x86_64-pc-windows-msvc"],
+  ["sdk-tooling", "windows", "-m", "distribution.verify_windows"],
 ]
-
-[distribution.nuget]
-package_id = "NaviApps.ConfigurationStorage"
-project = "bindings/dotnet/src/NaviApps.ConfigurationStorage/NaviApps.ConfigurationStorage.csproj"
-nuget_config = "bindings/dotnet/NuGet.Config"
-readme = "bindings/dotnet/README.md"
-license = "LICENSE"

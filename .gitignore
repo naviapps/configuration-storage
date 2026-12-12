@@ -2,6 +2,7 @@
 /target/
 /.build/
 /.native-build/
+/Artifacts/
 /build/
 /.swiftpm/
 /Package.resolved

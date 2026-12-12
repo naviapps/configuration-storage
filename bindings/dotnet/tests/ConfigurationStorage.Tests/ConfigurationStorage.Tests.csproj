@@ -1,9 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <UseAppHost>false</UseAppHost>
-  </PropertyGroup>
-  <ItemGroup>
-    <ProjectReference Include="../../src/NaviApps.ConfigurationStorage/NaviApps.ConfigurationStorage.csproj" />
-  </ItemGroup>
-</Project>
