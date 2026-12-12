@@ -40,9 +40,9 @@ internal sealed class StoreHandle : SafeHandleZeroOrMinusOneIsInvalid
     protected override bool ReleaseHandle() { native.DestroyStore(handle); return true; }
 }
 
-internal sealed partial class PInvokeStorageNative : IStorageNative
+internal sealed class PInvokeStorageNative : IStorageNative
 {
-    internal const uint SupportedAbiVersion = 14;
+    internal const uint SupportedAbiVersion = 15;
     private const string Library = "configuration_storage";
     internal static readonly PInvokeStorageNative Instance = new();
     private PInvokeStorageNative() { }

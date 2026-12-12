@@ -145,8 +145,8 @@ a lossy path or aborts while encoding that failure.
 `unsupportedFormatVersion` identifies an unsupported stored SQLite format;
 `unsupportedABIVersion` identifies an incompatible native ABI before the store opens.
 .NET uses `UnsupportedFormatVersion` and `UnsupportedAbiVersion` respectively.
-Native ABI 14 applies to the store, independent recovery-copy commands and optional save
-queue. Store and recovery requests pass payload bytes separately from JSON metadata.
+Native ABI 15 applies to the store and independent recovery-copy commands.
+Store and recovery requests pass payload bytes separately from JSON metadata.
 Update native libraries and bindings together. The SQLite and portable recovery-copy
 formats remain unchanged.
 

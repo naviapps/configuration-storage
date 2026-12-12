@@ -1,6 +1,6 @@
 {
   "abiProbeArchitecture": "arm64",
-  "abiVersion": 14,
+  "abiVersion": 15,
   "architectures": [
     "arm64",
     "x86_64"
@@ -5112,12 +5112,6 @@
     "_configuration_storage_recovery_copy_request",
     "_configuration_storage_result_destroy",
     "_configuration_storage_result_view_v14",
-    "_configuration_storage_save_queue_begin",
-    "_configuration_storage_save_queue_complete",
-    "_configuration_storage_save_queue_create",
-    "_configuration_storage_save_queue_destroy",
-    "_configuration_storage_save_queue_enqueue",
-    "_configuration_storage_save_queue_view",
     "_configuration_storage_store_destroy",
     "_configuration_storage_store_open",
     "_configuration_storage_store_open_existing",
@@ -5228,16 +5222,14 @@
     "crates/core/src/candidates.rs": "dbb45645b941e910f7da96b32d35f86ff21bc96f5e6669ca7edb0f0b28af0c63",
     "crates/core/src/database.rs": "f299c896e2286aea14d7e255427c9f3ee4463c15f1ea63c000ccefb1d4678cc0",
     "crates/core/src/filesystem.rs": "c70acffae3bc6bb939084466328b24f1713d33e1c0e01c06947ffa38c85985f6",
-    "crates/core/src/lib.rs": "926311a069a2d75b95237939d50dcfa63460acf659b470f40f96fd060e8e067e",
+    "crates/core/src/lib.rs": "8e71e922aa1ae4bf607875ae3f7ab1b434417a19533f6c571d543e9a5a8a1ec3",
     "crates/core/src/recovery.rs": "97f8c425f22d55a0ec21f41a1973256f68cf4fd9a1c4d5b03fd4fdee6d7a5e80",
-    "crates/core/src/save_queue.rs": "d279f9780f63f95b165337ee342cf264be2e90fcc7f570944039c9411d0405f2",
     "crates/core/src/store.rs": "e47ea7d7a558d9f6ce881fbe3804d819ef74c290264f0c1ee8fd93701d881cf7",
     "crates/ffi/Cargo.toml": "5148122cd22c852d286f94eaba5e55852787ff59264ad56cf9ab86ff750f342c",
-    "crates/ffi/include/configuration_storage.h": "de7ce1c66e7db20550a5a09f978f5e916bdd52d1ff8326c1db8d30c2f92c537d",
+    "crates/ffi/include/configuration_storage.h": "2c332d046ac8a6da12b357b94ef08fbd63d48cfe2e55708b7c059477594dc869",
     "crates/ffi/module.modulemap": "4a5b636c08e518084a7cc47ccaca3acbd0847ce3642cb72049f94d704e39df0f",
-    "crates/ffi/src/lib.rs": "7cf71ad947d8b79dc2faed2fef0c563a5c18b917e2b72bdb6aa540fa6d5d2579",
+    "crates/ffi/src/lib.rs": "a0ceae285d9d9616c3033742390028aff69376e40dc2710d2e6b6d7e6ea7e1aa",
     "crates/ffi/src/recovery_copy.rs": "607cf3f3c9e92caa70f87097ebea32e2945de22759c4584679283616e97a3de5",
-    "crates/ffi/src/save_queue.rs": "5fa40bcf728937de371190923fc5329b22f1f8ca03aec10a91d96e357be92fa8",
     "rust-toolchain.toml": "6b1cf8341d9a08d76c6deb1e9df90a0b208d0ef0d00ee05e0173e9cd4f0f425d",
     "sdk-tooling.toml#native": "9f68bec198a507e88ae46be9eef34dc497880fd68ec415404ad4c4115be1a676"
   },
@@ -5248,12 +5240,12 @@
     "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Headers": "036ae9446c4f0c59046671d1d96e2de4f606b340d8a5c1927b2d51bc293e0365",
     "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Modules": "278b6b2d8f8418e2e4877a67a109b6e3865174e4fa7405870a643e95cbc2f783",
     "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Resources": "c213ee8e9c523538d862da3e5716b64bf090f6a1be08914954ae33cfbda7dbb2",
-    "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Versions/A/CConfigurationStorage": "e18ffbfd754ba691e551829c7774409b6be48089feb6756fbee8fbb60e895b5a",
-    "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Versions/A/Headers/configuration_storage.h": "de7ce1c66e7db20550a5a09f978f5e916bdd52d1ff8326c1db8d30c2f92c537d",
+    "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Versions/A/CConfigurationStorage": "592fcfb8c59d2a54fcebdb166a3978b6c200f027999a6ca696b41f3dbb2a6191",
+    "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Versions/A/Headers/configuration_storage.h": "2c332d046ac8a6da12b357b94ef08fbd63d48cfe2e55708b7c059477594dc869",
     "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Versions/A/Modules/module.modulemap": "4a5b636c08e518084a7cc47ccaca3acbd0847ce3642cb72049f94d704e39df0f",
     "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Versions/A/Resources/Info.plist": "2ee94042c7811e9b91b589f38561b9d2ff43e3a88bfa69b15b52f6d2efffef1e",
     "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Versions/A/Resources/ThirdPartyNotices.txt": "923e35bf730ea9e98767b6cbdd817981bac506b4f0a9cb64b14ab0e7ba1b42bb",
-    "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Versions/A/_CodeSignature/CodeResources": "6e3fd0a46d8113a10bc963c89f32217ddcd663150717ffe2bc4a6e991e540cf3",
+    "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Versions/A/_CodeSignature/CodeResources": "4ba37b06e77c93cde633d2b2ce83041242fd7dc4009f5f23440094f1b27af660",
     "Artifacts/CConfigurationStorage.xcframework/macos-arm64_x86_64/CConfigurationStorage.framework/Versions/Current": "ee26006c07174064a7bed9b283a8b016d74a295e05c4e23a1846538d69b23c5f"
   },
   "productionSources": [
@@ -5262,11 +5254,9 @@
     "crates/core/src/filesystem.rs",
     "crates/core/src/lib.rs",
     "crates/core/src/recovery.rs",
-    "crates/core/src/save_queue.rs",
     "crates/core/src/store.rs",
     "crates/ffi/src/lib.rs",
-    "crates/ffi/src/recovery_copy.rs",
-    "crates/ffi/src/save_queue.rs"
+    "crates/ffi/src/recovery_copy.rs"
   ],
   "schema": 3,
   "toolInputs": {

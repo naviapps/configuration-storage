@@ -8,11 +8,9 @@
 #include <stdint.h>
 
 // Native ABI version. The SQLite schema remains version 1.
-#define CONFIGURATION_STORAGE_ABI_VERSION 14u
+#define CONFIGURATION_STORAGE_ABI_VERSION 15u
 
 typedef struct ConfigurationStorageResult ConfigurationStorageResult;
-
-typedef struct ConfigurationStorageSaveQueue ConfigurationStorageSaveQueue;
 
 typedef struct ConfigurationStorageStore ConfigurationStorageStore;
 
@@ -23,15 +21,6 @@ typedef struct ConfigurationStorageResultView {
   const uint8_t *payload;
   size_t payload_length;
 } ConfigurationStorageResultView;
-
-typedef struct ConfigurationStorageSaveQueueView {
-  uint64_t revision;
-  uint64_t committed_revision;
-  uint64_t pending_revision;
-  uint64_t writing_revision;
-  uint64_t failed_revision;
-  uint32_t has_unsaved_changes;
-} ConfigurationStorageSaveQueueView;
 
 #ifdef __cplusplus
 extern "C" {
@@ -110,35 +99,6 @@ struct ConfigurationStorageResult *configuration_storage_recovery_copy_request(c
                                                                                size_t length,
                                                                                const uint8_t *payload,
                                                                                size_t payload_length);
-
-// Creates an independent queue for write coalescing. The caller owns snapshot
-// values, timing, file I/O, callbacks and retry policy, and chooses when to
-// start a write.
-struct ConfigurationStorageSaveQueue *configuration_storage_save_queue_create(void);
-
-// # Safety
-// Owner stays live. Zero rejects null/exhausted state without changing pending work.
-uint64_t configuration_storage_save_queue_enqueue(const struct ConfigurationStorageSaveQueue *owner);
-
-// # Safety
-// Owner stays live. Zero means there is no pending claim or a write is in flight.
-uint64_t configuration_storage_save_queue_begin(const struct ConfigurationStorageSaveQueue *owner);
-
-// # Safety
-// Owner stays live. succeeded is 0/1. Result: 0 invalid, 1 committed,
-// 2 current failure retained, 3 older failure superseded by a pending edit.
-// Invalid input does not advance the queue.
-uint32_t configuration_storage_save_queue_complete(const struct ConfigurationStorageSaveQueue *owner,
-                                                   uint64_t revision,
-                                                   uint32_t succeeded);
-
-// # Safety
-// Owner stays live. Revision zero means absence; null produces an empty view.
-struct ConfigurationStorageSaveQueueView configuration_storage_save_queue_view(const struct ConfigurationStorageSaveQueue *owner);
-
-// # Safety
-// Null or exclusively owned, with no concurrent calls or live references.
-void configuration_storage_save_queue_destroy(struct ConfigurationStorageSaveQueue *owner);
 
 #ifdef __cplusplus
 }  // extern "C"

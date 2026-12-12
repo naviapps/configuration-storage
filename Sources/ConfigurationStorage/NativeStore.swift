@@ -18,7 +18,7 @@ enum NativeFilePath {
 
 // Require the source contract even if an old framework ships matching old headers.
 enum NativeABI {
-  static let supportedVersion: UInt32 = 14
+  static let supportedVersion: UInt32 = 15
 
   static func requireCompatible(
     headerVersion: UInt32 = CONFIGURATION_STORAGE_ABI_VERSION,

@@ -6,11 +6,9 @@ mod recovery;
 pub use recovery::{
     RecoveryCopy, read_recovery_copy, validate_recovery_copy_configuration, write_recovery_copy,
 };
-mod save_queue;
 mod store;
 
 use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
-pub use save_queue::{SaveCompletion, SaveQueueSnapshot, SnapshotSaveQueue};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, path::PathBuf};
 pub use store::ConfigurationStore;

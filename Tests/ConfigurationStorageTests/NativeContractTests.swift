@@ -5,15 +5,15 @@ import XCTest
 
 @MainActor
 final class NativeContractTests: XCTestCase {
-  func testCurrentHeaderAndBinaryMeetABI14Contract() throws {
-    XCTAssertEqual(NativeABI.supportedVersion, 14)
+  func testCurrentHeaderAndBinaryMeetABI15Contract() throws {
+    XCTAssertEqual(NativeABI.supportedVersion, 15)
     try NativeABI.requireCompatible()
   }
 
   func testOlderAndFutureRuntimeABIsAreRejected() {
-    for version in [UInt32(0), 13, 15] {
+    for version in [UInt32(0), 14, 16] {
       XCTAssertThrowsError(
-        try NativeABI.requireCompatible(headerVersion: 14, runtimeVersion: { version })
+        try NativeABI.requireCompatible(headerVersion: 15, runtimeVersion: { version })
       ) { error in
         XCTAssertEqual(error as? ConfigurationStorageError, .init(.unsupportedABIVersion))
       }
@@ -21,7 +21,7 @@ final class NativeContractTests: XCTestCase {
   }
 
   func testStaleHeaderIsRejectedBeforeRuntimeEntryEvenIfItWouldMatchItsBinary() {
-    for version in [UInt32(0), 13, 15] {
+    for version in [UInt32(0), 14, 16] {
       var calledRuntime = false
       XCTAssertThrowsError(
         try NativeABI.requireCompatible(
@@ -35,47 +35,6 @@ final class NativeContractTests: XCTestCase {
       }
       XCTAssertFalse(calledRuntime)
     }
-  }
-
-  func testSaveQueueRejectsIncompatibleABIWithoutCreatingAQueue() {
-    for version in [UInt32(0), 13, 15] {
-      for (header, runtime) in [(version, version), (14, version)] {
-        var calledRuntime = false
-        XCTAssertThrowsError(
-          try SnapshotSaveQueue<Int>(
-            commit: { _ in },
-            headerVersion: header,
-            runtimeVersion: {
-              calledRuntime = true
-              return runtime
-            },
-            createQueue: {
-              XCTFail("An incompatible ABI must not create a queue.")
-              return nil
-            })
-        ) { error in
-          XCTAssertEqual(error as? ConfigurationStorageError, .init(.unsupportedABIVersion))
-        }
-        XCTAssertEqual(calledRuntime, header == 14)
-      }
-    }
-  }
-
-  func testSaveQueueReportsNullNativeCreationAsInvalidNativeResponse() {
-    var createdQueue = false
-    XCTAssertThrowsError(
-      try SnapshotSaveQueue<Int>(
-        commit: { _ in },
-        headerVersion: 14,
-        runtimeVersion: { 14 },
-        createQueue: {
-          createdQueue = true
-          return nil
-        })
-    ) { error in
-      XCTAssertEqual(error as? ConfigurationStorageError, .init(.invalidNativeResponse))
-    }
-    XCTAssertTrue(createdQueue)
   }
 
   func testWriteCommandEncodesOnlyMetadata() throws {

@@ -1,6 +1,5 @@
 //! Owned synchronous C boundary; hosts schedule disk work away from their UI executor.
 mod recovery_copy;
-mod save_queue;
 #[cfg(test)]
 mod tests;
 use configuration_storage::{
@@ -25,7 +24,7 @@ pub struct ConfigurationStorageResultView {
     pub payload_length: usize,
 }
 /// Native ABI version. The SQLite schema remains version 1.
-pub const CONFIGURATION_STORAGE_ABI_VERSION: u32 = 14u32;
+pub const CONFIGURATION_STORAGE_ABI_VERSION: u32 = 15u32;
 
 const MAXIMUM_METADATA_BYTES: usize = 1024 * 1024;
 fn invalid() -> Failure {

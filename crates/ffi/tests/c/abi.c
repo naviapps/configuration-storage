@@ -267,26 +267,6 @@ static void owner_publication_retry(const char *directory, rlim_t limit) {
 }
 #endif
 
-static void save_queue_contract(void) {
-    ConfigurationStorageSaveQueue *queue = configuration_storage_save_queue_create();
-    assert(queue);
-    assert(configuration_storage_save_queue_enqueue(queue) == 1);
-    assert(configuration_storage_save_queue_enqueue(queue) == 2);
-    assert(configuration_storage_save_queue_begin(queue) == 2);
-    assert(configuration_storage_save_queue_enqueue(queue) == 3);
-    ConfigurationStorageSaveQueueView writing = configuration_storage_save_queue_view(queue);
-    assert(writing.revision == 3 && !writing.committed_revision && writing.pending_revision == 3 &&
-           writing.writing_revision == 2 && !writing.failed_revision &&
-           writing.has_unsaved_changes == 1);
-    assert(configuration_storage_save_queue_complete(queue, 2, 1) == 1);
-    assert(configuration_storage_save_queue_begin(queue) == 3);
-    assert(configuration_storage_save_queue_complete(queue, 3, 1) == 1);
-    ConfigurationStorageSaveQueueView saved = configuration_storage_save_queue_view(queue);
-    assert(saved.revision == 3 && saved.committed_revision == 3 && !saved.pending_revision &&
-           !saved.writing_revision && !saved.failed_revision && !saved.has_unsaved_changes);
-    configuration_storage_save_queue_destroy(queue);
-}
-
 static void recovery_copy_contract(ConfigurationStorageStore *store, const char *directory) {
     failure(configuration_storage_recovery_copy_request(NULL, 0, NULL, 0), "invalidConfiguration");
     size_t capacity = strlen(directory) * 6 + 512;
@@ -405,12 +385,11 @@ int main(int argc, char **argv) {
     free(config);
 
 #ifndef _WIN32
-    /* Claim the outer fixture before adding subdirectories; fork before queue work. */
+    /* Claim the outer fixture before adding subdirectories. */
     owner_publication_retry(directory, 0);
     owner_publication_retry(directory, 4);
 #endif
     existing_store_contract(directory);
-    save_queue_contract();
 
     char *json = success(store, "{\"command\":\"load\"}", NULL, 0);
     assert(strstr(json, "\"generation\":null"));

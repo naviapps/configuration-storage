@@ -3,11 +3,11 @@
 Opaque, transactional configuration snapshots backed by a Rust engine and a synchronous C ABI.
 The Swift product and module are `ConfigurationStorage`; its native framework is
 `CConfigurationStorage.xcframework`. Swift requires Swift 6.3 and macOS 26 or later.
-The Swift and .NET bindings require native ABI 14.
+The Swift and .NET bindings require native ABI 15.
 
 ## Documentation
 
-- [Swift usage](#explicit-writes) and [client write coalescing](#optional-client-write-coalescing).
+- [Swift usage](#explicit-writes).
 - [Backup and recovery](docs/RECOVERY.md): checkpoint review, retained snapshots,
   raw recovery evidence and the portable-copy format.
 - [.NET guide](bindings/dotnet/README.md): installation, managed ownership and typed errors.
@@ -69,7 +69,7 @@ the SDK source checkout. Public C types use the full `ConfigurationStorage` pref
 including `ConfigurationStorageStore` and `ConfigurationStorageResultView`.
 
 Compare `configuration_storage_abi_version()` with the header version before opening a
-store. ABI 14 uses `configuration_storage_store_request` and
+store. ABI 15 uses `configuration_storage_store_request` and
 `configuration_storage_recovery_copy_request` for UTF-8 JSON metadata up to 1 MiB
 and separate payload bytes. Supply `NULL, 0` for commands without input bytes. For writes,
 zero bytes represent an initialized empty payload. The borrowed result view
@@ -77,7 +77,8 @@ zero bytes represent an initialized empty payload. The borrowed result view
 and a non-null pointer with length zero for empty bytes. Copy retained data before
 destroying its result owner. Update the C header, library and bindings together.
 Use `saveGeneration` with the same inputs as `save` to receive only the committed
-generation as a JSON string.
+generation as a JSON string. ABI 15 removes the client save queue. Schedule and
+coalesce saves in the host.
 
 ## Install from .NET
 
@@ -171,19 +172,6 @@ Backup rotation requires `prepareBackup`, host validation of its held backup or
 absence, and `createBackup` with the preparation token. Restore uses a separate
 backup token. The [backup and recovery guide](docs/RECOVERY.md) covers review,
 damaged checkpoints, retained snapshots and portable copies.
-
-## Optional client write coalescing
-
-Swift `SnapshotSaveQueue<Snapshot>` and .NET `SnapshotSaveQueue<TSnapshot>` coalesce
-immutable pending snapshots without starting a scheduler. Enqueue never writes;
-explicit flushes share one writer, retain current failures for retry and prevent
-obsolete failures from restoring old edits. Hosts choose debounce, flush and retry
-timing. Construct Swift queues with `try SnapshotSaveQueue(commit:)` and propagate
-an ABI mismatch or invalid native response before accepting edits. Swift
-`SnapshotSaveState` tracks client revisions and unsaved changes independently of
-store generations. Cancelling a flush does not cancel a commit already in flight.
-Revision exhaustion leaves pending work intact, so the host must retain the
-rejected edit.
 
 ## Test fixtures
 

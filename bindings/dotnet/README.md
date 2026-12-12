@@ -137,20 +137,11 @@ running. Await outstanding tasks to observe completed writes during shutdown.
 `StorageException.Failure` carries the `ErrorCode` and any `RecoveryDirectory`.
 That directory contains [raw evidence](https://github.com/naviapps/configuration-storage/blob/main/docs/RECOVERY.md#raw-recovery-limits).
 `UnsupportedFormatVersion` identifies an unsupported stored SQLite format.
-`UnsupportedAbiVersion` reports a native ABI mismatch before store, save-queue
-or recovery-copy work starts. ABI 14 uses JSON metadata and a separate byte
+`UnsupportedAbiVersion` reports a native ABI mismatch before store or
+recovery-copy work starts. ABI 15 uses JSON metadata and a separate byte
 buffer. The binding copies borrowed bytes and supports reflection-disabled JSON.
 Invalid native replies produce `InvalidDataException`. Native loader exceptions
 retain their standard .NET types.
-
-## Optional client write coalescing
-
-`SnapshotSaveQueue<TSnapshot>` keeps the latest pending immutable client
-snapshot. `Enqueue` performs no writes. Explicit `FlushAsync` calls share one
-writer, retain current failures for retry and keep obsolete failures from
-replacing newer edits. The host chooses flush timing. `State` uses client
-revisions independent of on-disk generations and compares by revision fields
-and `HasUnsavedChanges`.
 
 ## Development and validation
 

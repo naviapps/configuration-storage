@@ -18,7 +18,6 @@ struct ConfigurationStorageConsumer {
     defer { try? manager.removeItem(at: directory) }
     try await exercise(directory: directory.appendingPathComponent("store", isDirectory: true))
     try await exerciseRecoveryCopy(in: directory)
-    try await exerciseSaveQueue()
     print("Standalone ConfigurationStorage acceptance passed.")
   }
 
@@ -113,24 +112,4 @@ struct ConfigurationStorageConsumer {
       "Restoration did not persist the reviewed payload")
   }
 
-  @MainActor
-  private static func exerciseSaveQueue() async throws {
-    let queue = try SnapshotSaveQueue<Int> { _ in }
-    let idle = queue.state
-    try require(idle == queue.state, "Equal idle save queue observations compared unequal")
-
-    let revision = try queue.enqueue(1)
-    let pending = queue.state
-    try require(
-      pending == queue.state && pending != idle && pending.pendingRevision == revision
-        && pending.hasUnsavedChanges,
-      "Save queue observations did not reflect pending work")
-
-    try await queue.flush()
-    let committed = queue.state
-    try require(
-      committed == queue.state && committed != pending && committed.committedRevision == revision
-        && !committed.hasUnsavedChanges,
-      "Save queue observations did not reflect the committed revision")
-  }
 }

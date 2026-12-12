@@ -64,11 +64,9 @@ try
     await ConfigurationRecoveryCopy.WriteAsync(path, candidate.Snapshot.Payload!);
     var portable = await ConfigurationRecoveryCopy.ReadAsync(path);
     var token = await store.PrepareRestoreAsync(portable.Payload);
-    var queue = new SnapshotSaveQueue<byte[]>(async payload => { await store.RestoreSnapshotAsync(payload, token); });
-    var revision = queue.Enqueue(portable.Payload);
-    await queue.FlushAsync();
+    var restoredCopy = await store.RestoreSnapshotAsync(portable.Payload, token);
     var loaded = await reopened.LoadAsync();
-    if (queue.State.CommittedRevision != revision || loaded.Generation == restored.Generation
+    if (loaded != restoredCopy || loaded.Generation == restored.Generation
         || !loaded.Payload!.SequenceEqual(saved.Payload!) || await ConfigurationRecoveryCopy.ReadAsync(path) != portable)
         throw new InvalidOperationException("Portable restoration failed to persist the bytes or changed the installed copy.");
 }

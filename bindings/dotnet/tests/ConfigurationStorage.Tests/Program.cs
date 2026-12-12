@@ -207,7 +207,6 @@ if (args.Length != 0)
     Check(args.Length == 1 && args[0] == "--native", "Pass --native to test the native library copied to the build output.");
     await OpenExistingTests.RunNativeAsync();
     await LazyOpenTests.RunNativeAsync();
-    await SnapshotSaveQueueTests.RunAsync();
     await RecoveryCopyTests.RunNativeAsync();
     await RestoreSnapshotTests.RunNativeAsync();
     await BackupRebuildTests.RunNativeAsync();
