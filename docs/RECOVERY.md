@@ -36,6 +36,7 @@ Publication reports `conflict` if the selected checkpoint's verified readback no
 longer matches the generation and bytes it wrote.
 Prepare and validate again before retrying. Preparation leaves the checkpoint
 and host editing baseline unchanged.
+Library upgrades can invalidate outstanding review tokens.
 
 The backup's own token authorizes restoration. Reading a backup verifies a
 private copy and rechecks the current raw selection, including its marker

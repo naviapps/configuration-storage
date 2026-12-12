@@ -773,28 +773,28 @@ fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
                 expected,
                 "prepare: {sidecar}, legacy={legacy}"
             );
-            // A raw token has the same format as one issued by older versions.
+            // Supply a token for the raw revision without calling preparation.
             // Publication must repeat the ownership and format checks.
-            let mut legacy_token = Sha256::new();
-            legacy_token.update(b"configuration-storage-backup-rebuild-v1\0");
+            let mut identity = Sha256::new();
+            identity.update(b"configuration-storage-backup-rebuild-v2\0");
             for bytes in [
                 configuration(dir.path()).owner.as_bytes(),
                 generation.as_bytes(),
             ] {
-                legacy_token.update((bytes.len() as u64).to_le_bytes());
-                legacy_token.update(bytes);
+                identity.update((bytes.len() as u64).to_le_bytes());
+                identity.update(bytes);
             }
-            legacy_token.update(
+            identity.update(
                 filesystem::selection_fingerprint(dir.path())
                     .unwrap()
                     .digest,
             );
-            legacy_token.update(
+            identity.update(
                 filesystem::backup_fingerprint(dir.path(), None)
                     .unwrap()
                     .digest,
             );
-            let token: String = legacy_token
+            let token: String = identity
                 .finalize()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))

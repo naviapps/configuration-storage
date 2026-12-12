@@ -32,6 +32,12 @@ enum SelectorPublication {
     Replace,
 }
 
+enum BackupPurpose {
+    Restore,
+    Rotate,
+    Rebuild,
+}
+
 #[derive(PartialEq, Eq)]
 struct BackupRevision {
     primary: filesystem::SelectionFingerprint,
@@ -405,8 +411,8 @@ impl ConfigurationStore {
         revision: &BackupRevision,
     ) -> BackupSnapshot {
         let token = self.backup_token(
+            BackupPurpose::Restore,
             snapshot.generation.as_deref().unwrap_or_default(),
-            snapshot.payload.as_deref().unwrap_or_default(),
             revision,
         );
         BackupSnapshot {
@@ -416,16 +422,22 @@ impl ConfigurationStore {
         }
     }
 
-    fn backup_token(&self, generation: &str, payload: &[u8], revision: &BackupRevision) -> String {
+    fn backup_token(
+        &self,
+        purpose: BackupPurpose,
+        generation: &str,
+        revision: &BackupRevision,
+    ) -> String {
         let mut identity = Sha256::new();
-        identity.update(b"configuration-storage-backup-selection-v1");
-        for bytes in [
-            self.configuration.owner.as_bytes(),
-            generation.as_bytes(),
-            payload,
-        ] {
-            hash_length_prefixed(&mut identity, bytes);
-        }
+        identity.update(match purpose {
+            BackupPurpose::Restore => b"configuration-storage-backup-restore-v2\0".as_slice(),
+            BackupPurpose::Rotate => b"configuration-storage-backup-rotation-v2\0".as_slice(),
+            BackupPurpose::Rebuild => b"configuration-storage-backup-rebuild-v2\0".as_slice(),
+        });
+        // The verified generation already binds the payload checksum. The raw
+        // fingerprints bind that review to the exact on-disk selections.
+        hash_length_prefixed(&mut identity, self.configuration.owner.as_bytes());
+        hash_length_prefixed(&mut identity, generation.as_bytes());
         identity.update(revision.primary.digest);
         identity.update(revision.backup.digest);
         digest_hex(identity.finalize().into())
@@ -449,7 +461,7 @@ impl ConfigurationStore {
         let _lease = self.lock()?;
         self.backup_source(expected_generation, |_, _, _| ())?;
         let revision = self.backup_revision()?;
-        let token = self.backup_rotation_token_at(expected_generation, &revision);
+        let token = self.backup_token(BackupPurpose::Rotate, expected_generation, &revision);
         #[cfg(test)]
         tests::phase(tests::Phase::PreparationAdmitted);
         let captured = self.capture_backup_locked(&revision, None, |generation, payload, _| {
@@ -549,7 +561,7 @@ impl ConfigurationStore {
     ) -> Result<BackupSnapshot, Failure> {
         let _lease = self.lock()?;
         let revision = self.backup_revision()?;
-        if self.backup_rotation_token_at(expected_generation, &revision) != token {
+        if self.backup_token(BackupPurpose::Rotate, expected_generation, &revision) != token {
             return Err(Failure::new(ErrorCode::BackupChanged));
         }
         #[cfg(test)]
@@ -693,40 +705,6 @@ impl ConfigurationStore {
         Ok(())
     }
 
-    fn backup_rebuild_token_at(
-        &self,
-        expected_generation: &str,
-        revision: &BackupRevision,
-    ) -> String {
-        let mut identity = Sha256::new();
-        identity.update(b"configuration-storage-backup-rebuild-v1\0");
-        for bytes in [
-            self.configuration.owner.as_bytes(),
-            expected_generation.as_bytes(),
-        ] {
-            hash_length_prefixed(&mut identity, bytes);
-        }
-        identity.update(revision.primary.digest);
-        identity.update(revision.backup.digest);
-        digest_hex(identity.finalize().into())
-    }
-
-    fn backup_rotation_token_at(
-        &self,
-        expected_generation: &str,
-        revision: &BackupRevision,
-    ) -> String {
-        // The existing raw revision binds both selections. A separate purpose
-        // prevents a rebuild/restore token from authorizing destructive rotation.
-        let mut identity = Sha256::new();
-        identity.update(b"configuration-storage-backup-rotation-v1\0");
-        identity.update(
-            self.backup_rebuild_token_at(expected_generation, revision)
-                .as_bytes(),
-        );
-        digest_hex(identity.finalize().into())
-    }
-
     fn review_backup_for_rebuild(&self, revision: &BackupRevision) -> Result<(), Failure> {
         let filesystem::BackupSelection::Checkpoint(name) = &revision.backup.selection else {
             return Ok(());
@@ -758,7 +736,7 @@ impl ConfigurationStore {
         tests::phase(tests::Phase::ReconstructionAdmitted);
         self.review_backup_for_rebuild(&revision)?;
         self.require_backup_revision(&revision, None)?;
-        Ok(self.backup_rebuild_token_at(expected_generation, &revision))
+        Ok(self.backup_token(BackupPurpose::Rebuild, expected_generation, &revision))
     }
 
     /// Selects a fresh verified checkpoint and retains the entire previous family.
@@ -770,7 +748,7 @@ impl ConfigurationStore {
     ) -> Result<BackupSnapshot, Failure> {
         let _lease = self.lock()?;
         let revision = self.backup_revision()?;
-        if self.backup_rebuild_token_at(expected_generation, &revision) != token {
+        if self.backup_token(BackupPurpose::Rebuild, expected_generation, &revision) != token {
             return Err(Failure::new(ErrorCode::BackupChanged));
         }
         #[cfg(test)]
@@ -957,7 +935,8 @@ impl ConfigurationStore {
         let _lease = self.lock()?;
         let (payload, _, revision) =
             self.read_backup_projected(None, |generation, payload, revision, _| {
-                (self.backup_token(&generation, payload, revision) == validated_token)
+                (self.backup_token(BackupPurpose::Restore, &generation, revision)
+                    == validated_token)
                     .then(|| payload.to_vec())
             })?;
         let payload = payload.ok_or_else(|| Failure::new(ErrorCode::BackupChanged))?;

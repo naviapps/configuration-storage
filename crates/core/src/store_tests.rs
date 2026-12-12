@@ -595,7 +595,7 @@ fn invalid_selection_splice_fixture(canonical_missing: bool, prepare: bool) {
     };
     set_invalid(&marker, &invalid);
     let revision = store.backup_revision().unwrap();
-    let token = store.backup_rotation_token_at(generation, &revision);
+    let token = store.backup_token(BackupPurpose::Rotate, generation, &revision);
     let hook_marker = marker.clone();
     let hook_invalid = invalid.clone();
     PHASE_HOOK.with(|hook| {
@@ -858,7 +858,7 @@ fn backup_preparation_rejects_staged_aba_between_revision_and_capture() {
     let current = store.save(Some(generation), b"current primary").unwrap();
     let generation = current.generation.as_deref().unwrap();
     let revision = store.backup_revision().unwrap();
-    let initial = store.backup_rotation_token_at(generation, &revision);
+    let initial = store.backup_token(BackupPurpose::Rotate, generation, &revision);
     let path = store.backup_path().unwrap();
     let raw_a = fs::read(&path).unwrap();
 
@@ -876,7 +876,11 @@ fn backup_preparation_rejects_staged_aba_between_revision_and_capture() {
     let captured = store.capture_backup_locked(&revision, None, |_, _, _| ());
     fs::write(&path, &raw_a).unwrap();
     assert_eq!(
-        store.backup_rotation_token_at(generation, &store.backup_revision().unwrap()),
+        store.backup_token(
+            BackupPurpose::Rotate,
+            generation,
+            &store.backup_revision().unwrap()
+        ),
         initial
     );
     assert_eq!(
