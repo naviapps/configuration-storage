@@ -200,22 +200,21 @@ impl ConfigurationStore {
             if !filesystem::exists(&path)? {
                 return Err(Failure::new(ErrorCode::SnapshotCandidateMissing));
             }
-            filesystem::regular(&path)?;
-            let expected = filesystem::family_fingerprint(&path)?;
-            identity = Some(expected);
-            let modified_at = filesystem::modification_time(&fs::metadata(&path)?)?;
             let workspace = tempfile::Builder::new()
                 .prefix("configuration-inspection-")
                 .tempdir()?;
-            let staged =
-                filesystem::capture_verified_family(&path, workspace.path(), expected, false)?;
+            let metadata = filesystem::copy_family_into(&path, workspace.path(), false)?
+                .ok_or_else(|| Failure::new(ErrorCode::SnapshotCandidateMissing))?;
+            let staged = workspace.path().join(path.file_name().unwrap());
+            let expected = filesystem::family_fingerprint(&staged)?;
+            identity = Some(expected);
+            let modified_at = filesystem::modification_time(&metadata)?;
             let snapshot = database::read_snapshot(
                 &staged,
                 &self.configuration,
                 database::SnapshotRead::InspectionCopy,
             );
-            // The private copy already matched expected. Check the source once,
-            // after SQLite has finished with the disposable family.
+            // Bind the result to the bytes captured before SQLite could recover the copy.
             filesystem::require_family_revision(&path, expected)?;
             Ok(SnapshotCandidate {
                 id: id.to_owned(),

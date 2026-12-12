@@ -470,7 +470,13 @@ pub(crate) fn preserve_family(path: &Path, root: &Path) -> Result<PathBuf, Failu
         .prefix(".capture-")
         .tempdir_in(&parent)?;
     let result = staging.path();
-    capture_verified_family(path, result, expected, true)?;
+    copy_family_into(path, result, true)?;
+    sync_directory(result)?;
+    require_family_fingerprint(
+        &result.join(path.file_name().unwrap()),
+        expected,
+        ErrorCode::Busy,
+    )?;
     require_family_revision(path, expected)?;
     if exists(&destination)? {
         existing_directory(&destination)?;
@@ -503,23 +509,6 @@ pub(crate) fn check_raw_family_size(path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Checks that the private copy matches an earlier observation. The caller
-/// rechecks the source at its publication or readback boundary.
-pub(crate) fn capture_verified_family(
-    path: &Path,
-    directory: &Path,
-    expected: [u8; 32],
-    durable: bool,
-) -> Result<PathBuf, Failure> {
-    copy_family_into(path, directory, durable)?;
-    if durable {
-        sync_directory(directory)?;
-    }
-    let staged = directory.join(path.file_name().unwrap());
-    require_family_fingerprint(&staged, expected, ErrorCode::Busy)?;
-    Ok(staged)
-}
-
 fn require_family_fingerprint(
     path: &Path,
     expected: [u8; 32],
@@ -535,17 +524,23 @@ pub(crate) fn require_family_revision(path: &Path, expected: [u8; 32]) -> Result
     require_family_fingerprint(path, expected, ErrorCode::Busy)
 }
 
+/// Copies bounded regular files and returns metadata from the copied main-file handle.
 pub(crate) fn copy_family_into(
     path: &Path,
     directory: &Path,
     durable: bool,
-) -> Result<(), Failure> {
+) -> Result<Option<fs::Metadata>, Failure> {
     let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
+    let mut main = None;
     for source in family_paths(path) {
         if exists(&source)? {
             let input = source_file(&source)?;
-            if input.metadata()?.len() > remaining {
+            let metadata = input.metadata()?;
+            if metadata.len() > remaining {
                 return Err(Failure::new(ErrorCode::RawRecoveryLimitExceeded));
+            }
+            if source == path {
+                main = Some(metadata);
             }
             let mut input = input.take(remaining.saturating_add(1));
             let target = directory.join(source.file_name().unwrap());
@@ -560,7 +555,7 @@ pub(crate) fn copy_family_into(
             }
         }
     }
-    Ok(())
+    Ok(main)
 }
 
 pub(crate) fn family_fingerprint(path: &Path) -> Result<[u8; 32], Failure> {

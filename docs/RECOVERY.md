@@ -214,10 +214,11 @@ the store. Contention remains `busy`; an unsupported lock fails the operation.
 
 Reading copies the SQLite main/journal/WAL/SHM family into private temporary files.
 SQLite can recover the disposable copy; it never opens or changes the original
-family during inspection. The raw family is bounded to 256 MiB and checked before
-and after copying/verification; payloads retain the configured byte limit. A source
-change fails the inspection. Corruption, foreign ownership and unsupported formats
-remain separate errors. `snapshotCandidateMissing` denotes an absent candidate;
+family during inspection. The raw family is bounded to 256 MiB. The private copy
+is fingerprinted before SQLite opens it and checked against the source after
+inspection. A mismatch fails the inspection. Payloads retain the configured byte
+limit. Corruption, foreign ownership and unsupported formats remain separate
+errors. `snapshotCandidateMissing` denotes an absent candidate;
 `rawRecoveryLimitExceeded` denotes an excessive raw inspection family. Listing one
 bad file never validates it or prevents inspecting other managed candidates.
 Rollback journal footers naming a super-journal are refused before SQLite opens
@@ -227,7 +228,7 @@ files outside the managed family. Live operations preserve the raw journal evide
 [SQLite rollback-journal format](https://www.sqlite.org/fileformat2.html#the_rollback_journal).
 
 `ConfigurationSnapshotCandidate` returns initialized immutable snapshot bytes, the
-original file's signed modification date and the selection observation. Inspection
+copied main file's original signed modification date and the selection observation. Inspection
 does not advance an editing baseline, choose a payload, authorize a write or delete
 retained data. Hosts validate these held bytes, call `prepareRestore(payload:)`
 before presenting their restore decision, and pass the same bytes and token to
