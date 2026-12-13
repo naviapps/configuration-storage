@@ -13,6 +13,9 @@ GitHub-hosted CI independent of private dependencies. Use the public SDK Tooling
 revision in `sdk-tooling.toml` for shared checks and distribution validation. Use login:false
 and task-scoped tools. Maintain documentation and comments in English.
 
+Use Git commit revisions for SDK development. Create version tags and releases
+only when explicitly requested for distribution.
+
 Never seed over an unreadable, missing selected, foreign or newer store. Retain
 old generations on restore. Copy raw SQLite families before automatic recovery;
 raw recovery captures are not verified logical backups. Read-only observation must
