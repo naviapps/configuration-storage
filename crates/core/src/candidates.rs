@@ -1,7 +1,8 @@
 //! Explicit bounded inspection of managed snapshot files; never chooses a recovery policy.
 use crate::{
     ConfigurationStore, ErrorCode, Failure, MAXIMUM_CANDIDATES_PER_PAGE, SnapshotCandidate,
-    SnapshotCandidatePage, SnapshotCandidateReference, SnapshotCandidateSource, database,
+    SnapshotCandidatePage, SnapshotCandidateReference, SnapshotCandidateSource, SnapshotSummary,
+    SnapshotSummaryPage, database,
     filesystem::{
         self, ACTIVE_BACKUP, ACTIVE_GENERATION, BACKUPS, GENERATIONS, LEGACY_BACKUP_FILE,
     },
@@ -180,6 +181,38 @@ impl ConfigurationStore {
         Ok(SnapshotCandidatePage {
             candidates,
             next_cursor,
+        })
+    }
+
+    /// Inspect one bounded page, dropping the payload bytes after each callback.
+    /// Missing, unreadable, uninitialized and rejected candidates set `skipped`.
+    /// The cursor advances across all references, even if none pass inspection.
+    /// Re-read any chosen candidate before presenting or approving a restore.
+    pub fn summarize_snapshot_candidates<T>(
+        &self,
+        limit: usize,
+        after: Option<&str>,
+        source: Option<SnapshotCandidateSource>,
+        mut summarize: impl FnMut(&[u8]) -> Option<T>,
+    ) -> Result<SnapshotSummaryPage<T>, Failure> {
+        let page = self.list_snapshot_candidates(limit, after, source)?;
+        let entries: Vec<_> = page
+            .candidates
+            .iter()
+            .filter_map(|reference| {
+                let candidate = self.read_snapshot_candidate(&reference.id).ok()?;
+                Some(SnapshotSummary {
+                    id: candidate.id,
+                    generation: candidate.snapshot.generation?,
+                    modified_at: candidate.modified_at,
+                    summary: summarize(candidate.snapshot.payload.as_deref()?)?,
+                })
+            })
+            .collect();
+        Ok(SnapshotSummaryPage {
+            skipped: entries.len() != page.candidates.len(),
+            entries,
+            next_cursor: page.next_cursor,
         })
     }
 

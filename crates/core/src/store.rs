@@ -56,7 +56,14 @@ fn valid_owner(bytes: &[u8]) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
 }
 
-/// Thread-safe, file-owned store. No payload schema, callbacks, scheduler or UI.
+/// The host's policy for the current storage-verified checkpoint.
+pub enum CheckpointAction {
+    Rotate,
+    /// Publish a fresh checkpoint and retain the previous file family.
+    Rebuild,
+}
+
+/// Thread-safe, file-owned store. Hosts own payload validation and save scheduling.
 pub struct ConfigurationStore {
     pub(crate) configuration: Configuration,
     admission: Admission,
@@ -467,22 +474,64 @@ impl ConfigurationStore {
     /// The expected primary generation is content-bound; preparation never grants an
     /// editing baseline, replaces a checkpoint or interprets either payload.
     pub fn prepare_backup(&self, expected_generation: &str) -> Result<BackupPreparation, Failure> {
-        let _lease = self.lock()?;
-        self.backup_source(expected_generation, |_| ())?;
-        let revision = self.backup_revision()?;
+        let (capture, revision) = self.capture_checkpoint(expected_generation)?;
+        let captured = capture?;
         let token = self.backup_token(BackupPurpose::Rotate, expected_generation, &revision);
-        #[cfg(test)]
-        tests::phase(tests::Phase::PreparationAdmitted);
-        let captured = self.capture_backup_locked(&revision, None, |generation, payload, _| {
-            database::snapshot(generation, payload)
-        })?;
-        self.require_backup_revision(&revision, None)?;
         Ok(BackupPreparation {
             backup: captured.snapshot.map(|(snapshot, modified_at)| {
                 self.backup_snapshot(snapshot, modified_at, &revision)
             }),
             token,
         })
+    }
+
+    /// Refresh the checkpoint from a known primary generation. The host reviews
+    /// opaque checkpoint bytes outside the storage lease. Its decision stays
+    /// bound to that capture, including when a fresh file must retain the old
+    /// checkpoint. Storage damage also uses fresh reconstruction.
+    pub fn refresh_checkpoint<E: From<Failure>>(
+        &self,
+        expected_generation: &str,
+        validate_existing: impl FnOnce(&Snapshot) -> Result<CheckpointAction, E>,
+    ) -> Result<BackupSnapshot, E> {
+        let (capture, revision) = self.capture_checkpoint(expected_generation)?;
+        let action = match capture {
+            Ok(captured) => match captured.snapshot {
+                Some((snapshot, _)) => validate_existing(&snapshot)?,
+                None => CheckpointAction::Rotate,
+            },
+            Err(error) if error.code == ErrorCode::InvalidStoredData => CheckpointAction::Rebuild,
+            Err(error) => return Err(error.into()),
+        };
+        match action {
+            CheckpointAction::Rotate => self.create_backup(
+                expected_generation,
+                &self.backup_token(BackupPurpose::Rotate, expected_generation, &revision),
+            ),
+            CheckpointAction::Rebuild => self.rebuild_backup(
+                expected_generation,
+                &self.backup_token(BackupPurpose::Rebuild, expected_generation, &revision),
+            ),
+        }
+        .map_err(E::from)
+    }
+
+    fn capture_checkpoint(
+        &self,
+        expected_generation: &str,
+    ) -> Result<(Result<CapturedBackup<Snapshot>, Failure>, BackupRevision), Failure> {
+        let _lease = self.lock()?;
+        self.backup_source(expected_generation, |_| ())?;
+        let revision = self.backup_revision()?;
+        #[cfg(test)]
+        tests::phase(tests::Phase::PreparationAdmitted);
+        let captured = self.capture_backup_locked(&revision, None, |generation, payload, _| {
+            database::snapshot(generation, payload)
+        });
+        if captured.is_ok() {
+            self.require_backup_revision(&revision, None)?;
+        }
+        Ok((captured, revision))
     }
 
     fn capture_backup_locked<T>(

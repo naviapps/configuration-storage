@@ -14,6 +14,12 @@ generation. Validate the exact bytes in `preparation.backup` when it holds a
 checkpoint. After the host approves the held checkpoint or its absence, call
 `store.create_backup(expected_generation, &preparation.token)`.
 
+For synchronous Rust hosts, `store.refresh_checkpoint(expected_generation, validate_existing)`
+combines capture and publication. The validator runs outside the storage lease
+and can reject the checkpoint, rotate it, or request fresh reconstruction
+that retains the old files. This operation also reconstructs damaged storage.
+Publication rechecks the raw selection reviewed for either decision.
+
 To restore, call `store.read_backup()` and validate the returned
 `candidate.snapshot.payload` against the host schema. After approval, call
 `store.restore_backup(&candidate.token)`. The SDK rejects stale approval.
@@ -179,6 +185,11 @@ for reference in &page.candidates {
 }
 // Pass page.next_cursor.as_deref() as the next call's cursor.
 ```
+
+Rust callers can use `summarize_snapshot_candidates` to project each verified
+payload into a summary. The inspection marks unreadable, empty and rejected
+candidates as skipped. The next cursor follows the scanned references even if
+every candidate on the page was skipped.
 
 An unscoped listing returns unverified references from both managed locations. A rebuild
 retains the old backup, so it remains inspectable even if the latest backup or

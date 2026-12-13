@@ -1,4 +1,6 @@
-use configuration_storage::{BackupSnapshot, Configuration, ConfigurationStore, ErrorCode};
+use configuration_storage::{
+    BackupSnapshot, CheckpointAction, Configuration, ConfigurationStore, ErrorCode, Failure,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -172,6 +174,58 @@ fn preparation_exposes_opaque_future_and_malformed_product_payloads_without_rota
         assert_eq!(store.load().unwrap(), current);
         assert!(!fixture.path().join("Recovery").exists());
     }
+}
+
+#[test]
+fn checkpoint_refresh_preserves_rejected_bytes_and_binds_reconstruction_to_review() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let store = open(root);
+    let original = store.save(None, b"opaque checkpoint").unwrap();
+    let initial = store
+        .refresh_checkpoint::<Failure>(original.generation.as_deref().unwrap(), |_| {
+            panic!("No selected checkpoint needs validation")
+        })
+        .unwrap();
+    assert_eq!(initial.snapshot, original);
+    let retained = backup_path(root);
+    let retained_bytes = fs::read(&retained).unwrap();
+    let current = store
+        .save(original.generation.as_deref(), b"current primary")
+        .unwrap();
+    let generation = current.generation.as_deref().unwrap();
+    let baseline = store.read_backup().unwrap();
+    assert_eq!(baseline.snapshot, initial.snapshot);
+
+    let rejected = store
+        .refresh_checkpoint::<Failure>(generation, |snapshot| {
+            assert_eq!(snapshot, &original);
+            Err(Failure::new(ErrorCode::InvalidConfiguration))
+        })
+        .unwrap_err();
+    assert_eq!(rejected.code, ErrorCode::InvalidConfiguration);
+    assert_eq!(fs::read(&retained).unwrap(), retained_bytes);
+    assert_eq!(store.read_backup().unwrap(), baseline);
+
+    let changed = store
+        .refresh_checkpoint::<Failure>(generation, |snapshot| {
+            assert_eq!(snapshot, &original);
+            assert_eq!(checkpoint(&store, generation).snapshot, current);
+            Ok(CheckpointAction::Rebuild)
+        })
+        .unwrap_err();
+    assert_eq!(changed.code, ErrorCode::BackupChanged);
+    assert_eq!(store.read_backup().unwrap().snapshot, current);
+    assert_eq!(backup_path(root), retained);
+
+    let retained_bytes = fs::read(&retained).unwrap();
+    let rebuilt = store
+        .refresh_checkpoint::<Failure>(generation, |_| Ok(CheckpointAction::Rebuild))
+        .unwrap();
+    assert_eq!(rebuilt.snapshot, current);
+    assert_ne!(backup_path(root), retained);
+    assert_eq!(fs::read(&retained).unwrap(), retained_bytes);
+    assert_eq!(store.load().unwrap(), current);
 }
 
 #[test]

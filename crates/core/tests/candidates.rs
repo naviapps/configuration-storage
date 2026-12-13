@@ -151,6 +151,55 @@ fn empty_inspection_does_not_initialize_or_select_data() {
 }
 
 #[test]
+fn summary_pages_advance_past_unreadable_and_rejected_candidates() {
+    use configuration_storage::SnapshotCandidateSource::Generation;
+
+    let root = tempfile::tempdir().unwrap();
+    let writer = store(root.path());
+    let saved = writer.save(None, b"application data").unwrap();
+    let stored_id = selected(root.path());
+    let stored_family = family(&path(root.path(), &stored_id));
+    let unreadable_id = "00000000-0000-0000-0000-000000000000";
+    let unreadable_path = path(root.path(), unreadable_id);
+    fs::write(&unreadable_path, b"damaged database").unwrap();
+
+    let first = writer
+        .summarize_snapshot_candidates(1, None, Some(Generation), |_: &[u8]| -> Option<()> {
+            panic!("unverified bytes reached the host")
+        })
+        .unwrap();
+    assert!(first.entries.is_empty() && first.skipped);
+    assert_eq!(first.next_cursor.as_deref(), Some(unreadable_id));
+
+    let last = writer
+        .summarize_snapshot_candidates(1, first.next_cursor.as_deref(), Some(Generation), |bytes| {
+            Some(bytes.len())
+        })
+        .unwrap();
+    let [entry] = last.entries.as_slice() else {
+        panic!("expected one verified summary");
+    };
+    assert!(!last.skipped && last.next_cursor.is_none());
+    assert_eq!(entry.id, stored_id);
+    assert_eq!(Some(&entry.generation), saved.generation.as_ref());
+    assert_eq!(entry.summary, b"application data".len());
+
+    let rejected = writer
+        .summarize_snapshot_candidates::<()>(
+            1,
+            first.next_cursor.as_deref(),
+            Some(Generation),
+            |_| None,
+        )
+        .unwrap();
+    assert!(rejected.entries.is_empty() && rejected.skipped);
+    assert!(rejected.next_cursor.is_none());
+    assert_eq!(selected(root.path()), stored_id);
+    assert_eq!(fs::read(unreadable_path).unwrap(), b"damaged database");
+    unchanged(&stored_family);
+}
+
+#[test]
 fn retained_latest_bytes_can_be_reviewed_and_explicitly_restored_again() {
     use configuration_storage::SnapshotCandidateSource::{Backup, Generation};
 

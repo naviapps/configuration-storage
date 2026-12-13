@@ -11,7 +11,7 @@ mod store;
 use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, path::PathBuf};
-pub use store::ConfigurationStore;
+pub use store::{CheckpointAction, ConfigurationStore};
 
 pub const MAXIMUM_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAXIMUM_CANDIDATES_PER_PAGE: usize = 256;
@@ -175,6 +175,25 @@ pub struct SnapshotCandidate {
     pub snapshot: Snapshot,
     pub modified_at: f64,
     pub is_selected: Option<bool>,
+}
+
+/// A verified file revision and the result of inspecting its payload.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotSummary<T> {
+    pub id: String,
+    pub generation: String,
+    pub modified_at: f64,
+    pub summary: T,
+}
+
+/// Summaries for one page of candidate references.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotSummaryPage<T> {
+    pub entries: Vec<SnapshotSummary<T>>,
+    pub skipped: bool,
+    pub next_cursor: Option<String>,
 }
 
 struct Base64Bytes<'a>(&'a [u8]);
