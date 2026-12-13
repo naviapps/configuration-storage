@@ -163,7 +163,8 @@ pins.
 Native builds collect production and build notices for arm64/x86_64 macOS and
 Windows x64 from Cargo archives verified against `Cargo.lock`. This includes the
 bundled SQLite disclaimer from `libsqlite3-sys/sqlite3/sqlite3.h` alongside the
-crate's MIT license. Builds also use the retained Rust notices and their
-[source and hash provenance](../ThirdParty/Rust/provenance.json).
+crate's MIT license. Builds assemble the Rust notices from retained text files and
+`COPYRIGHT-library.html` from the pinned compiler. The
+[provenance](../ThirdParty/Rust/provenance.json) supplies the expected hashes.
 Frameworks include the notices in `Resources/ThirdPartyNotices.txt`. Windows
 builds include the original notice files and their registry inventory.

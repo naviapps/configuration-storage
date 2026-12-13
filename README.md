@@ -121,5 +121,5 @@ checks the installed framework, generation conflicts and bounded restore.
 ## License
 
 This project is available under the [MIT License](LICENSE). Native builds include
-third-party notices from the locked Cargo archives and the retained
-[Rust notices](ThirdParty/Rust).
+third-party notices from the locked Cargo archives, the retained
+[Rust notices](ThirdParty/Rust) and the pinned compiler's standard-library notice.
