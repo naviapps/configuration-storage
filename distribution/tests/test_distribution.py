@@ -1,7 +1,5 @@
-import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from distribution import verify_windows as windows
@@ -9,24 +7,24 @@ from distribution import verify_windows as windows
 
 class WindowsDistributionTests(unittest.TestCase):
     def test_both_windows_c_fixtures_receive_their_owned_directory_argument(self):
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch.object(windows.c_compiler, "compile_c"),
-            patch.object(windows.windows, "require_pe_machine"),
-            patch.object(windows.subprocess, "run") as run,
-        ):
-            candidate = Path(directory).resolve()
-            native = SimpleNamespace(ffi=candidate)
-            windows.run_c_fixtures(candidate, native, candidate / "sdk.dll.lib", candidate, {})
+        with patch.object(windows, "accept_x64", return_value="x64") as accept:
+            windows.main()
 
-        abi, consumer = run.call_args_list
-        abi_work = abi.kwargs["cwd"]
-        consumer_work = consumer.kwargs["cwd"]
-        self.assertEqual(abi.args[0], (candidate / "abi.exe", abi_work / "store"))
-        self.assertEqual(consumer.args[0], (candidate / "c-consumer.exe", consumer_work))
-        self.assertEqual(abi_work.parent, candidate)
-        self.assertEqual(consumer_work.parent, candidate)
-        self.assertNotEqual(abi_work, consumer_work)
+        accept.assert_called_once()
+        (root,) = accept.call_args.args
+        options = accept.call_args.kwargs
+        self.assertEqual(options["c_fixture"], "crates/ffi/tests/c/abi.c")
+        self.assertEqual(options["additional_c_fixtures"], ("fixtures/consumers/c/main.c",))
+        self.assertEqual(options["c_flags"], ("/MT", "/D_CRT_SECURE_NO_WARNINGS"))
+        self.assertIs(options["configure_environment"], windows.configure_sqlite)
+        self.assertFalse(options["workspace_checks"])
+
+        abi_work, consumer_work = Path("abi-work"), Path("consumer-work")
+        arguments = options["c_arguments"]
+        self.assertEqual(arguments(root / options["c_fixture"], abi_work), (abi_work / "store",))
+        self.assertEqual(
+            arguments(root / options["additional_c_fixtures"][0], consumer_work), (consumer_work,)
+        )
 
     def test_windows_sqlite_uses_static_crt_without_overwriting_worker_environment(self):
         env = {
