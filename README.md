@@ -74,6 +74,10 @@ let saved = store.save(editing_base.generation.as_deref(), &encoded_draft)?;
 Call `save_generation` when the host already retains the encoded draft and
 only needs the committed generation. It performs the same transaction as
 `save`.
+Rust callers can use `save_generation_checked` to recheck a host precondition
+under the store lease before the transaction. A rejection returns the host's
+error and leaves the generation unchanged. The check should avoid recursive
+store calls. The lease only coordinates access through this store.
 
 Use an absolute directory path without parent components. The engine resolves
 existing parent aliases before creating missing directories and keeps that

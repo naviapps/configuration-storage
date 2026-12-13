@@ -299,6 +299,21 @@ impl ConfigurationStore {
         expected_generation: Option<&str>,
         payload: &[u8],
     ) -> Result<String, Failure> {
+        self.save_generation_checked(expected_generation, payload, || Ok(()))
+    }
+
+    /// Check a host precondition under the store lease before saving opaque bytes.
+    ///
+    /// The check runs once after validating the arguments and acquiring the lease,
+    /// before opening or creating the selected database for writing. A failed check
+    /// returns the host's error without attempting the save. The check should not
+    /// call into this store. The lease coordinates only users of this store.
+    pub fn save_generation_checked<E: From<Failure>>(
+        &self,
+        expected_generation: Option<&str>,
+        payload: &[u8],
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<String, E> {
         self.validate_payload_size(payload)?;
         if expected_generation.is_some_and(|value| {
             value.len() != 64
@@ -306,16 +321,17 @@ impl ConfigurationStore {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         }) {
-            return Err(Failure::new(ErrorCode::InvalidConfiguration));
+            return Err(Failure::new(ErrorCode::InvalidConfiguration).into());
         }
         let _lease = self.lock()?;
-        if let Some(path) = self.selected()? {
+        check()?;
+        let result = if let Some(path) = self.selected()? {
             self.with_preserved_family(&path, || {
                 database::update(&path, &self.configuration, expected_generation, payload)
             })
         } else {
             if expected_generation.is_some() {
-                return Err(Failure::new(ErrorCode::Conflict));
+                return Err(Failure::new(ErrorCode::Conflict).into());
             }
             self.publish_generation(
                 payload,
@@ -331,7 +347,8 @@ impl ConfigurationStore {
                     Ok(())
                 },
             )
-        }
+        };
+        result.map_err(E::from)
     }
     fn backup_path(&self) -> Result<PathBuf, Failure> {
         self.backup_path_at(self.root())

@@ -1201,6 +1201,51 @@ fn payload_digest_and_exclusive_root_lock_protect_against_external_changes() {
         .unwrap();
     assert_eq!(failure(store.load()).code, ErrorCode::InvalidStoredData);
 }
+
+#[test]
+fn checked_save_holds_the_lease_and_rejection_leaves_the_selection_untouched() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Rejection {
+        Host,
+        Store(Failure),
+    }
+    impl From<Failure> for Rejection {
+        fn from(failure: Failure) -> Self {
+            Self::Store(failure)
+        }
+    }
+
+    let (directory, store) = setup();
+    let other = ConfigurationStore::open_existing(configuration(directory.path())).unwrap();
+    let reject = || {
+        assert_eq!(failure(other.load()).code, ErrorCode::Busy);
+        Err(Rejection::Host)
+    };
+    let unexpected = || -> Result<(), Rejection> { panic!("invalid write must not run the check") };
+    assert_eq!(
+        store.save_generation_checked(Some("invalid"), b"first", unexpected),
+        Err(Failure::new(ErrorCode::InvalidConfiguration).into())
+    );
+    assert_eq!(
+        store.save_generation_checked(None, b"first", reject),
+        Err(Rejection::Host)
+    );
+    assert!(!directory.path().join("Generations").exists());
+    assert!(!directory.path().join("active-generation").exists());
+
+    let initial = store.save(None, b"initial").unwrap();
+    let expected = initial.generation.as_deref();
+    let database = selected(directory.path());
+    let original = fs::read(&database).unwrap();
+    assert_eq!(
+        store.save_generation_checked(expected, b"replacement", reject),
+        Err(Rejection::Host)
+    );
+    assert_eq!(store.load().unwrap(), initial);
+    assert_eq!(selected(directory.path()), database);
+    assert_eq!(fs::read(database).unwrap(), original);
+}
+
 #[test]
 fn invalid_limits_unowned_directories_and_missing_backups_are_conservative() {
     let dir = tempfile::tempdir().unwrap();
