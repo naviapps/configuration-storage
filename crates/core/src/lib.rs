@@ -177,6 +177,14 @@ pub struct SnapshotCandidate {
     pub is_selected: Option<bool>,
 }
 
+/// Verified candidate bytes and the token that binds them to the current raw selection.
+/// Hosts validate the payload and obtain explicit approval before restoring it.
+#[derive(Debug)]
+pub struct PreparedSnapshotRestore {
+    pub payload: Vec<u8>,
+    pub token: String,
+}
+
 /// A verified file revision and the result of inspecting its payload.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

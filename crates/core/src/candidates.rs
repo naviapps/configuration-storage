@@ -1,8 +1,8 @@
 //! Explicit bounded inspection of managed snapshot files; never chooses a recovery policy.
 use crate::{
-    ConfigurationStore, ErrorCode, Failure, MAXIMUM_CANDIDATES_PER_PAGE, SnapshotCandidate,
-    SnapshotCandidatePage, SnapshotCandidateReference, SnapshotCandidateSource, SnapshotSummary,
-    SnapshotSummaryPage, database,
+    ConfigurationStore, ErrorCode, Failure, MAXIMUM_CANDIDATES_PER_PAGE, PreparedSnapshotRestore,
+    Snapshot, SnapshotCandidate, SnapshotCandidatePage, SnapshotCandidateReference,
+    SnapshotCandidateSource, SnapshotSummary, SnapshotSummaryPage, database,
     filesystem::{
         self, ACTIVE_BACKUP, ACTIVE_GENERATION, BACKUPS, GENERATIONS, LEGACY_BACKUP_FILE,
     },
@@ -222,6 +222,50 @@ impl ConfigurationStore {
         let (source, stem) =
             parse_id(id).ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
         let _lease = self.lock()?;
+        let (snapshot, modified_at) = self.read_candidate_locked(source, stem)?;
+        Ok(SnapshotCandidate {
+            id: id.to_owned(),
+            source,
+            snapshot,
+            modified_at,
+            is_selected: self
+                .candidate_selection(source)
+                .as_ref()
+                .map(|selected| selected == id),
+        })
+    }
+
+    /// Rechecks a listed candidate and binds its original bytes to the current raw
+    /// selection under one store lease. A mismatched generation or timestamp and
+    /// an uninitialized candidate return `RestoreChanged`.
+    /// Validate the returned payload and obtain explicit approval before calling
+    /// `restore_snapshot` with those bytes and token.
+    pub fn prepare_snapshot_candidate_restore(
+        &self,
+        id: &str,
+        expected_generation: &str,
+        expected_modified_at: f64,
+    ) -> Result<PreparedSnapshotRestore, Failure> {
+        let (source, stem) =
+            parse_id(id).ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
+        let _lease = self.lock()?;
+        let (snapshot, modified_at) = self.read_candidate_locked(source, stem)?;
+        let payload = snapshot
+            .payload
+            .filter(|_| {
+                snapshot.generation.as_deref() == Some(expected_generation)
+                    && modified_at == expected_modified_at
+            })
+            .ok_or_else(|| Failure::new(ErrorCode::RestoreChanged))?;
+        let token = self.prepare_restore_locked(&payload)?;
+        Ok(PreparedSnapshotRestore { payload, token })
+    }
+
+    fn read_candidate_locked(
+        &self,
+        source: SnapshotCandidateSource,
+        stem: &str,
+    ) -> Result<(Snapshot, f64), Failure> {
         let directory = self.root().join(source.directory());
         let path = directory.join(format!("{stem}.sqlite"));
         let mut identity = None;
@@ -250,16 +294,7 @@ impl ConfigurationStore {
             );
             // Bind the result to the bytes captured before SQLite could recover the copy.
             filesystem::require_family_revision(&path, expected)?;
-            Ok(SnapshotCandidate {
-                id: id.to_owned(),
-                source,
-                snapshot: snapshot?,
-                modified_at,
-                is_selected: self
-                    .candidate_selection(source)
-                    .as_ref()
-                    .map(|selected| selected == id),
-            })
+            Ok((snapshot?, modified_at))
         })();
         result.map_err(|error| source_failure(&path, identity, error))
     }

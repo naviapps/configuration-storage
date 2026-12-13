@@ -224,12 +224,17 @@ The store uses single-database transactions; these references can name attached
 files outside the managed family. Live operations preserve the raw journal evidence. See the
 [SQLite rollback-journal format](https://www.sqlite.org/fileformat2.html#the_rollback_journal).
 
-A `SnapshotCandidate` owns the initialized payload, the copied main file's
-original modification time and the selection observation. Inspection leaves the
-editing baseline and retained files in place. The host validates the held bytes,
-calls `prepare_restore(payload)` before presenting the restore decision, and
-uses those same bytes and token with `restore_snapshot(payload, &token)` after
-approval. The raw-selection conflict checks still apply.
+A `SnapshotCandidate` holds the snapshot, the copied main file's original
+modification time and the selection observation. Inspection leaves the editing
+baseline and retained files in place. A Rust host reviewing a listed candidate
+passes its ID, generation and exact modification timestamp to
+`prepare_snapshot_candidate_restore`. The store verifies the candidate and binds
+its original payload to the current raw selection under the same lease. A changed
+generation or timestamp requires a fresh review. The host validates the held
+payload, presents the restore decision and passes those same bytes and token to
+`restore_snapshot` after approval. An intervening change to the active selection
+invalidates the token. C hosts can read the candidate and prepare the same payload
+using the existing `readSnapshotCandidate` and `prepareRestore` commands.
 
 An initialized response carries an opaque nonempty generation, including
 when the payload has zero bytes. An uninitialized response omits the payload

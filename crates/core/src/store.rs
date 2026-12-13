@@ -825,6 +825,10 @@ impl ConfigurationStore {
     pub fn prepare_restore(&self, payload: &[u8]) -> Result<String, Failure> {
         self.validate_payload_size(payload)?;
         let _lease = self.lock()?;
+        self.prepare_restore_locked(payload)
+    }
+
+    pub(super) fn prepare_restore_locked(&self, payload: &[u8]) -> Result<String, Failure> {
         let revision = filesystem::selection_fingerprint(self.root())?;
         Ok(self.restore_token(payload, &revision))
     }

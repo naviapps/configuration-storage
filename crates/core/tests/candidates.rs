@@ -282,15 +282,28 @@ fn retained_latest_bytes_can_be_reviewed_and_explicitly_restored_again() {
             .code,
         ErrorCode::Conflict
     );
-    // The host accepts these held bytes; inspection alone never authorizes a restore.
-    let payload = writer
-        .read_snapshot_candidate(&retained)
+    let page = writer
+        .summarize_snapshot_candidates(64, None, Some(Generation), |bytes| Some(bytes.len()))
         .unwrap()
-        .snapshot
-        .payload
+        .entries;
+    let entry = page.iter().find(|entry| entry.id == retained).unwrap();
+    assert_eq!(
+        writer
+            .prepare_snapshot_candidate_restore(&entry.id, &entry.generation, 0.0)
+            .unwrap_err()
+            .code,
+        ErrorCode::RestoreChanged
+    );
+    let review = writer
+        .prepare_snapshot_candidate_restore(&entry.id, &entry.generation, entry.modified_at)
         .unwrap();
-    let review = writer.prepare_restore(&payload).unwrap();
-    let recovered = writer.restore_snapshot(&payload, &review).unwrap();
+    assert_eq!(Some(&review.payload), latest.payload.as_ref());
+    assert_eq!(selected(root.path()), current);
+    assert_eq!(writer.load().unwrap(), restored);
+    unchanged(&original);
+    let recovered = writer
+        .restore_snapshot(&review.payload, &review.token)
+        .unwrap();
     assert_eq!(recovered.payload, latest.payload);
     assert_ne!(recovered.generation, latest.generation);
     assert_ne!(recovered.generation, restored.generation);
@@ -304,10 +317,15 @@ fn inspection_holds_the_read_bytes_without_advancing_a_writer_baseline() {
     let original_writer = store(root.path());
     let first = original_writer.save(None, &[1]).unwrap();
     let writer = store(root.path());
-    let second = writer.save(first.generation.as_deref(), &[2, 255]).unwrap();
+    let second = writer.save(first.generation.as_deref(), &[]).unwrap();
     let id = selected(root.path());
     let held = original_writer.read_snapshot_candidate(&id).unwrap();
     assert_eq!(held.snapshot, second);
+    let generation = held.snapshot.generation.as_deref().unwrap();
+    let review = original_writer
+        .prepare_snapshot_candidate_restore(&id, generation, held.modified_at)
+        .unwrap();
+    assert!(review.payload.is_empty());
     assert_eq!(
         original_writer
             .save(first.generation.as_deref(), &[3])
@@ -321,6 +339,21 @@ fn inspection_holds_the_read_bytes_without_advancing_a_writer_baseline() {
     assert_eq!(reread.snapshot, newer);
     assert_eq!(held.snapshot, second);
     assert_eq!(selected(root.path()), id);
+    assert_eq!(
+        original_writer
+            .prepare_snapshot_candidate_restore(&id, generation, reread.modified_at)
+            .unwrap_err()
+            .code,
+        ErrorCode::RestoreChanged
+    );
+    assert_eq!(
+        original_writer
+            .restore_snapshot(&review.payload, &review.token)
+            .unwrap_err()
+            .code,
+        ErrorCode::RestoreChanged
+    );
+    assert_eq!(original_writer.load().unwrap(), newer);
 }
 
 #[test]
@@ -602,8 +635,9 @@ fn oversized_raw_main_or_combined_family_is_rejected_before_materialization() {
 fn inspection_obeys_the_existing_root_lock() {
     let root = tempfile::tempdir().unwrap();
     let writer = store(root.path());
-    writer.save(None, b"accepted").unwrap();
+    let saved = writer.save(None, b"accepted").unwrap();
     let id = selected(root.path());
+    let candidate = writer.read_snapshot_candidate(&id).unwrap();
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -619,6 +653,17 @@ fn inspection_obeys_the_existing_root_lock() {
     );
     assert_eq!(
         writer.read_snapshot_candidate(&id).unwrap_err().code,
+        ErrorCode::Busy
+    );
+    assert_eq!(
+        writer
+            .prepare_snapshot_candidate_restore(
+                &id,
+                saved.generation.as_deref().unwrap(),
+                candidate.modified_at,
+            )
+            .unwrap_err()
+            .code,
         ErrorCode::Busy
     );
 }
@@ -831,11 +876,18 @@ fn retained_backup_can_restore_when_primary_and_selected_backup_are_damaged() {
     assert_eq!(recovered.source, Backup);
     assert_eq!(recovered.snapshot, a);
     assert_eq!(recovered.is_selected, Some(false));
-    let held = recovered.snapshot.payload.unwrap();
-    let token = writer.prepare_restore(&held).unwrap();
-    let restored = writer.restore_snapshot(&held, &token).unwrap();
+    let review = writer
+        .prepare_snapshot_candidate_restore(
+            &old.id,
+            recovered.snapshot.generation.as_deref().unwrap(),
+            recovered.modified_at,
+        )
+        .unwrap();
+    let restored = writer
+        .restore_snapshot(&review.payload, &review.token)
+        .unwrap();
     assert_eq!(writer.load().unwrap(), restored);
-    assert_eq!(restored.payload, Some(held));
+    assert_eq!(restored.payload, Some(review.payload));
     assert_eq!(family(&old_backup), original);
     assert_eq!(fs::read(&damaged_primary).unwrap(), b"damaged primary");
     assert_eq!(fs::read(&damaged_backup).unwrap(), b"damaged backup");
