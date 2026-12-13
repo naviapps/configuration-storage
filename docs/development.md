@@ -43,7 +43,7 @@ Run Make targets through `mise exec --` so their recipes use the pinned tools.
 | Command                         | Coverage                                                                      | Executes tests |
 | ------------------------------- | ----------------------------------------------------------------------------- | -------------- |
 | `make check`                    | Source lint, Rust Clippy and tests, and the C ABI fixture                     | Yes            |
-| `make check-distribution`       | Distribution fixture tests, C ABI and independent Rust and C clients          | Yes            |
+| `make check-distribution`       | C ABI and independent Rust and C clients                                      | Yes            |
 | `make lint`                     | Owned source formatting, lint and workflow checks                             | No             |
 | `make lint-rust`                | Rust workspace Clippy, locked/offline                                         | No             |
 | `make prepare-native`           | Reuse a verified macOS framework or build it from the local source            | No             |
@@ -52,7 +52,6 @@ Run Make targets through `mise exec --` so their recipes use the pinned tools.
 | `make check-fast`               | Source lint and Rust compilation                                              | No             |
 | `make test-rust`                | Rust workspace tests and doctests, locked/offline                             | Yes            |
 | `make test-c`                   | Native verification and disposable-store C ABI consumer                       | Yes            |
-| `make test-distribution-tools`  | SDK build/fixture policy tests                                                | Yes            |
 | `make test-installed-consumers` | Independent Git Rust and installed C clients using fresh consumer directories | Yes            |
 | `make acceptance`               | `check` and `check-distribution`                                              | Yes            |
 | `make clean`                    | Remove checkout-local build outputs                                           | No             |
@@ -132,11 +131,11 @@ mise trust mise.toml
 mise install python uv cargo:cbindgen
 mise exec -- rustup target add x86_64-pc-windows-msvc
 mise exec -- cargo fetch --locked --target x86_64-pc-windows-msvc
-mise run sdk-tooling -- python -m distribution.verify_windows
+mise run sdk-tooling -- windows accept
 ```
 
-The driver builds the x64 DLL and bundled SQLite with the static CRT, verifies
-the native ABI and notices, and runs the C ABI and independent C clients.
+SDK Tooling builds the x64 DLL and bundled SQLite with the static CRT, verifies
+the native ABI and notices, and runs the Rust workspace and both C fixtures.
 The accepted native build is retained in `.native-build/windows/win-x64`.
 Use its DLL and MSVC import library with the generated
 `crates/ffi/include/configuration_storage.h` from the same build.

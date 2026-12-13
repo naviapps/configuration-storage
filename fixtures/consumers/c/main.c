@@ -1,7 +1,9 @@
 #ifdef _WIN32
 #include "configuration_storage.h"
+#include <direct.h>
 #else
 #include <CConfigurationStorage/configuration_storage.h>
+#include <unistd.h>
 #endif
 #include <assert.h>
 #include <ctype.h>
@@ -116,9 +118,19 @@ static void save(ConfigurationStorageStore *store, const char *generation, const
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 1 || argc == 2);
+    char *owned_directory = NULL;
+    if (argc == 1) {
+#ifdef _WIN32
+        owned_directory = _getcwd(NULL, 0);
+#else
+        owned_directory = getcwd(NULL, 0);
+#endif
+        assert(owned_directory != NULL);
+    }
     assert(configuration_storage_abi_version() == CONFIGURATION_STORAGE_ABI_VERSION);
-    char *config = configuration(argv[1]);
+    char *config = configuration(argc == 2 ? argv[1] : owned_directory);
+    free(owned_directory);
     ConfigurationStorageStore *writer = open_store(config);
     const char load[] = "{\"command\":\"load\"}";
     char response[RESPONSE_CAPACITY], first[RESPONSE_CAPACITY], latest[RESPONSE_CAPACITY];

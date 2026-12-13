@@ -1,3 +1,10 @@
+#ifdef _MSC_VER
+#define _CRT_SECURE_NO_WARNINGS
+#ifdef _DLL
+#error The Windows ABI fixture requires the static CRT.
+#endif
+#endif
+
 #include "configuration_storage.h"
 #include <assert.h>
 #include <errno.h>
@@ -353,16 +360,18 @@ static void snapshot_candidates_contract(ConfigurationStorageStore *store) {
 int main(int argc, char **argv) {
     assert(argc == 1 || argc == 2);
     char *owned_store = NULL;
-#ifndef _WIN32
-    /* SDK Tooling runs the macOS fixture from a disposable working directory. */
+    /* SDK Tooling runs the fixture from a disposable working directory. */
     if (argc == 1) {
+#ifdef _WIN32
+        char *working_directory = _getcwd(NULL, 0);
+#else
         char *working_directory = getcwd(NULL, 0);
+#endif
         assert(working_directory != NULL);
         owned_store = child_path(working_directory, "store");
         free(working_directory);
         assert_missing_path(owned_store);
     }
-#endif
     const char *directory = argc == 2 ? argv[1] : owned_store;
     assert(directory != NULL);
     assert(configuration_storage_abi_version() == CONFIGURATION_STORAGE_ABI_VERSION);

@@ -17,6 +17,9 @@ header = "configuration_storage.h"
 [checks.bindings]
 abi_fixture = "crates/ffi/tests/c/abi.c"
 
+[checks.windows]
+c_fixtures = ["crates/ffi/tests/c/abi.c", "fixtures/consumers/c/main.c"]
+
 [distribution.macos]
 commands = [
   ["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"],
@@ -27,6 +30,5 @@ commands = [
 [distribution.windows]
 commands = [
   ["rustup", "install", "--no-self-update"],
-  ["cargo", "test", "--workspace", "--locked", "--target", "x86_64-pc-windows-msvc"],
-  ["sdk-tooling", "windows", "-m", "distribution.verify_windows"],
+  ["sdk-tooling", "windows", "accept"],
 ]
