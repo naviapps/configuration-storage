@@ -160,11 +160,10 @@ An ABI change requires matching native frameworks, Windows x64 DLLs, headers
 and receipts. Run the C ABI and independent consumer checks before advancing
 pins.
 
-Retain the production and build notices for arm64/x86_64 macOS and Windows x64,
-including Windows notices during a macOS rebuild. See the [registry notice inventory](../ThirdParty/registry-notices.json)
-for crate versions. Preserve the bundled SQLite disclaimer from
-`libsqlite3-sys/sqlite3/sqlite3.h` alongside the crate's MIT license.
-
-Builds use the local Rust notices and their [source and hash provenance](../ThirdParty/Rust/provenance.json).
-Frameworks preserve the notices in `Resources/ThirdPartyNotices.txt`.
-Windows builds retain the original notice files.
+Native builds collect production and build notices for arm64/x86_64 macOS and
+Windows x64 from Cargo archives verified against `Cargo.lock`. This includes the
+bundled SQLite disclaimer from `libsqlite3-sys/sqlite3/sqlite3.h` alongside the
+crate's MIT license. Builds also use the retained Rust notices and their
+[source and hash provenance](../ThirdParty/Rust/provenance.json).
+Frameworks include the notices in `Resources/ThirdPartyNotices.txt`. Windows
+builds include the original notice files and their registry inventory.

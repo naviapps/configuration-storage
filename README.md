@@ -120,5 +120,6 @@ checks the installed framework, generation conflicts and bounded restore.
 
 ## License
 
-This project is available under the [MIT License](LICENSE). Third-party components
-retain their original notices in [ThirdParty](ThirdParty).
+This project is available under the [MIT License](LICENSE). Native builds include
+third-party notices from the locked Cargo archives and the retained
+[Rust notices](ThirdParty/Rust).
