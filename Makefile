@@ -2,11 +2,11 @@ CARGO ?= cargo
 SDK_TOOLING ?= mise run sdk-tooling --
 
 .DEFAULT_GOAL := check
-.PHONY: help check check-source check-distribution check-fast check-rust \
+.PHONY: help check check-source check-bindings check-distribution check-fast check-format check-rust \
 	acceptance native prepare-native native-verify check-header generate-header lint lint-rust format \
 	test-rust test-installed-consumers test-c clean
 
-check-rust lint-rust test-rust: export CARGO_EXECUTABLE := $(value CARGO)
+check-format check-rust lint-rust test-rust: export CARGO_EXECUTABLE := $(value CARGO)
 
 help:
 	@awk -F '|' -v default_target="$(.DEFAULT_GOAL)" '$$2 ~ /^ `make / { \
@@ -17,10 +17,11 @@ help:
 	}' docs/development.md
 
 check: check-source
-check-source: lint lint-rust test-rust test-c
-check-distribution: test-c test-installed-consumers
-check-fast: lint check-rust
-acceptance: check check-distribution
+check-source: check-format lint-rust test-rust
+check-bindings: lint test-c
+check-distribution: check-source check-bindings test-installed-consumers
+check-fast: check-format check-rust
+acceptance: check-distribution
 
 native: prepare-native
 prepare-native:
@@ -36,6 +37,8 @@ lint:
 	env -u CARGO $(SDK_TOOLING) quality check
 format:
 	$(SDK_TOOLING) quality format
+check-format:
+	"$$CARGO_EXECUTABLE" fmt --all -- --check
 lint-rust:
 	"$$CARGO_EXECUTABLE" clippy --workspace --all-targets --locked --offline -- -D warnings
 check-rust:

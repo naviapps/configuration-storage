@@ -5,11 +5,14 @@ For SDK installation and explicit writes, see the [overview](../README.md).
 
 ## Setup and source layout
 
-Use macOS 26 or later, Xcode for the native C build, Git and mise
-2026.10.15 or later. Set `DEVELOPER_DIR` to the selected Xcode's
-`Contents/Developer` directory when using another installation.
-Review [mise.toml](../mise.toml) and [rust-toolchain.toml](../rust-toolchain.toml)
-before installing the pinned tools.
+For Rust source checks, use the [pinned Rust toolchain](../rust-toolchain.toml)
+and a C compiler for bundled SQLite. Run `cargo fetch --locked` before the
+offline checks.
+
+Native C checks use macOS 26 or later, Xcode, Git and mise 2026.10.15 or later.
+Set `DEVELOPER_DIR` to the selected Xcode's `Contents/Developer` directory when
+using another installation. Review [mise.toml](../mise.toml) before installing
+the pinned native tools.
 
 ```sh
 mise trust mise.toml
@@ -31,29 +34,31 @@ and independent Rust and C clients are in `fixtures/consumers/`.
 
 ## First test
 
-Run `mise exec -- make test-rust` for the locked, offline Rust suite after
-setup. `mise exec -- make check` also runs source lint, Clippy and the C ABI
+Run `make check` for Rust formatting, Clippy and the locked, offline test suite.
+Use `mise exec -- make check-bindings` for repository-wide lint and the C ABI
 fixture against the native framework.
 
 ## Choose a check
 
 `make help` lists the available targets; the default `make` runs `make check`.
-Run Make targets through `mise exec --` so their recipes use the pinned tools.
+Run native and distribution targets through `mise exec --` so their recipes
+use the pinned tools.
 
 | Command                         | Coverage                                                                      | Executes tests |
 | ------------------------------- | ----------------------------------------------------------------------------- | -------------- |
-| `make check`                    | Source lint, Rust Clippy and tests, and the C ABI fixture                     | Yes            |
-| `make check-distribution`       | C ABI and independent Rust and C clients                                      | Yes            |
+| `make check`                    | Rust formatting, Clippy and tests                                             | Yes            |
+| `make check-bindings`           | Repository-wide lint and the C ABI fixture                                    | Yes            |
+| `make check-distribution`       | Rust, native and independent Rust and C client checks                         | Yes            |
 | `make lint`                     | Owned source formatting, lint and workflow checks                             | No             |
 | `make lint-rust`                | Rust workspace Clippy, locked/offline                                         | No             |
 | `make prepare-native`           | Reuse a verified macOS framework or build it from the local source            | No             |
 | `make native-verify`            | Source/artifact receipt, notices, exports and platform verification           | No             |
 | `make check-rust`               | Rust workspace library and test compilation, locked/offline                   | No             |
-| `make check-fast`               | Source lint and Rust compilation                                              | No             |
+| `make check-fast`               | Rust formatting and compilation                                               | No             |
 | `make test-rust`                | Rust workspace tests and doctests, locked/offline                             | Yes            |
 | `make test-c`                   | Native verification and disposable-store C ABI consumer                       | Yes            |
 | `make test-installed-consumers` | Independent Git Rust and installed C clients using fresh consumer directories | Yes            |
-| `make acceptance`               | `check` and `check-distribution`                                              | Yes            |
+| `make acceptance`               | Alias for `check-distribution`                                                | Yes            |
 | `make clean`                    | Remove checkout-local build outputs                                           | No             |
 
 Use compilation checks while editing and run the relevant tests before handoff.
