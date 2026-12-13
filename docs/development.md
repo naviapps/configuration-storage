@@ -25,61 +25,46 @@ The Rust fetch prepares locked dependencies for offline checks and the native
 framework build. The shared commands fetch the public SDK Tooling revision in
 [sdk-tooling.toml](../sdk-tooling.toml) on first use.
 
-`mise exec -- make prepare-native` reuses a verified framework or builds it
+`mise run prepare-native` reuses a verified framework or builds it
 into the ignored `Artifacts/` directory. C verification prepares the framework
 before running.
 
 Rust crates live in `crates/`. The C ABI fixture is in `crates/ffi/tests/c/`,
 and independent Rust and C clients are in `fixtures/consumers/`.
 
-## First test
-
-Run `make check` for Rust formatting, Clippy and the locked, offline test suite.
-Use `mise exec -- make check-bindings` for repository-wide lint and the C ABI
-fixture against the native framework.
-
 ## Choose a check
 
-`make help` lists the available targets; the default `make` runs `make check`.
-Run native and distribution targets through `mise exec --` so their recipes
-use the pinned tools.
+`mise tasks` lists the available tasks. Use the tools and workspace dependencies
+from [setup](#setup-and-source-layout) for native and distribution checks.
 
-| Command                         | Coverage                                                                      | Executes tests |
-| ------------------------------- | ----------------------------------------------------------------------------- | -------------- |
-| `make check`                    | Rust formatting, Clippy and tests                                             | Yes            |
-| `make check-bindings`           | Repository-wide lint and the C ABI fixture                                    | Yes            |
-| `make check-distribution`       | Rust, native and independent Rust and C client checks                         | Yes            |
-| `make lint`                     | Owned source formatting, lint and workflow checks                             | No             |
-| `make lint-rust`                | Rust workspace Clippy, locked/offline                                         | No             |
-| `make prepare-native`           | Reuse a verified macOS framework or build it from the local source            | No             |
-| `make native-verify`            | Source/artifact receipt, notices, exports and platform verification           | No             |
-| `make check-rust`               | Rust workspace library and test compilation, locked/offline                   | No             |
-| `make check-fast`               | Rust formatting and compilation                                               | No             |
-| `make test-rust`                | Rust workspace tests and doctests, locked/offline                             | Yes            |
-| `make test-c`                   | Native verification and disposable-store C ABI consumer                       | Yes            |
-| `make test-installed-consumers` | Independent Git Rust and installed C clients using fresh consumer directories | Yes            |
-| `make acceptance`               | Alias for `check-distribution`                                                | Yes            |
-| `make clean`                    | Remove checkout-local build outputs                                           | No             |
+| Command                       | Coverage                                              |
+| ----------------------------- | ----------------------------------------------------- |
+| `mise run --skip-tools check` | Rust formatting, Clippy and offline tests             |
+| `mise run prepare-native`     | Reuse or build the source-matched macOS framework     |
+| `mise run check-bindings`     | Repository-wide lint and the C ABI fixture            |
+| `mise run check-distribution` | Rust, native and independent Rust and C client checks |
 
-Use compilation checks while editing and run the relevant tests before handoff.
-`make acceptance` runs the full local macOS gate against the source-matched
-framework, using the tools and workspace dependencies from [setup](#setup-and-source-layout).
-See [independent consumers](#independent-consumers-and-ci) for the fresh Rust cache
-and [distribution checks](#maintainer-distribution-checks) for Windows and CI.
+For a faster Rust check while editing, run
+`cargo check --workspace --all-targets --locked --offline`. The source check
+also accepts `check-source` as its task name and can run its Cargo commands
+directly with the pinned Rust toolchain.
 The Rust suites exercise storage and recovery behavior. The C fixture
 exercises ownership, opaque bytes, typed errors and recovery across the C ABI.
 
-`mise exec -- make format` formats owned source. Static checks select files
-with Git and exclude native artifacts and original notices.
+`mise run sdk-tooling -- quality format` formats owned source. Static checks
+select files with Git and exclude native artifacts and original notices.
+`mise run sdk-tooling -- clean target .native-build build Artifacts` removes
+checkout-local build outputs.
 
-`CARGO` accepts an executable path. Use command-scoped `PATH`, `RUSTFLAGS`
-and `DEVELOPER_DIR` for provisioned tools. A task can use `CARGO_TARGET_DIR`
-for its own Rust build directory. Native builds use `target/native`.
+Use command-scoped `PATH`, `RUSTFLAGS` and `DEVELOPER_DIR` for provisioned
+tools. Cargo commands can use `CARGO_TARGET_DIR` for a separate Rust build
+directory. Native builds use `target/native`.
 
 ## Independent consumers and CI
 
-Run `make test-installed-consumers` from a clean, committed macOS checkout
-to run the independent Git Rust and installed C fixtures.
+From a clean, committed macOS checkout, run `mise run prepare-native` and
+`mise run sdk-tooling -- rust-c-consumers` for the independent Git Rust and
+installed C fixtures.
 Both check opaque bytes and generation conflicts in temporary stores. The Rust
 fixture resolves a fresh lock at the exact SDK commit and uses the registry to
 populate its cache. The C fixture uses a copied framework and notices.
@@ -118,7 +103,7 @@ gh workflow run check-sdk-distribution.yml -R naviapps/sdk-tooling \
   -f sdk=configuration-storage -f "revision=$(git rev-parse HEAD)"
 ```
 
-The corresponding local macOS gate is `mise exec -- make check-distribution`.
+The corresponding local macOS gate is `mise run check-distribution`.
 It prepares the native framework from the checkout before exercising its C
 interface and independent clients.
 
@@ -147,18 +132,19 @@ Use its DLL and MSVC import library with the generated
 
 ## Native rebuilds and provenance
 
-`mise exec -- make native` regenerates the C header and module map from the
-Rust FFI declarations before building the framework. Git ignores those local
-outputs. Source checks compare the generated files with the copies bundled in
-the XCFramework.
+`mise run prepare-native` regenerates the C header and module map from the
+Rust FFI declarations before building the framework when needed. Git ignores
+those local outputs. Source checks compare the generated files with the copies
+bundled in the XCFramework.
 
 The `[native]` section of [sdk-tooling.toml](../sdk-tooling.toml) declares the
-framework inputs, symbol prefix and minimum macOS version. The `make native`
-target requires the pinned Rust toolchain and both Darwin standard-library
-targets. Run `mise exec -- cargo fetch --locked` before the rebuild to prepare
-all target dependencies. It builds `libconfiguration_storage.dylib` in
-`target/native` and bundles both slices with minimum macOS 26.0. Its receipt is
-`Artifacts/native-build.json`; verification never refreshes it.
+framework inputs, symbol prefix and minimum macOS version. Preparation requires
+the pinned Rust toolchain and both Darwin standard-library targets. Run
+`mise exec -- cargo fetch --locked` before the rebuild to prepare all target
+dependencies. It builds `libconfiguration_storage.dylib` in `target/native`
+and bundles both slices with minimum macOS 26.0. Use
+`mise run sdk-tooling -- xcframework --verify` to validate the existing receipt
+at `Artifacts/native-build.json` without rebuilding.
 
 An ABI change requires matching native frameworks, Windows x64 DLLs, headers
 and receipts. Run the C ABI and independent consumer checks before advancing

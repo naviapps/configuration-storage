@@ -1,7 +1,7 @@
 min_version = "2026.10.15"
 
 [settings]
-# Keep the pinned Python ahead of the system copy inside Make recipes.
+# Keep the pinned Python ahead of the system copy inside tasks.
 activate_aggressive = true
 idiomatic_version_file_enable_tools = ["rust"]
 
@@ -22,3 +22,28 @@ uvx --from git+https://github.com/naviapps/sdk-tooling.git@{{ revision }} sdk-to
 python -c "raise SystemExit('Declare a full lowercase SDK Tooling SHA in sdk-tooling.toml')"
 {%- endif -%}
 """
+
+[tasks.check-source]
+description = "Check Rust formatting, lint and tests"
+alias = "check"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+  "cargo test --workspace --locked --offline",
+]
+
+[tasks.prepare-native]
+description = "Prepare the source-matched macOS framework"
+run = [{ task = "sdk-tooling", args = ["xcframework", "--ensure"] }]
+
+[tasks.check-bindings]
+description = "Lint the SDK and run its C ABI fixture"
+depends = ["prepare-native"]
+run = [
+  { task = "sdk-tooling", args = ["quality", "check"] },
+  { task = "sdk-tooling", args = ["check-binding", "c"] },
+]
+
+[tasks.check-distribution]
+description = "Run the macOS distribution plan, including independent Rust and C clients"
+run = [{ task = "sdk-tooling", args = ["distribution", "check", "--platform", "macos"] }]

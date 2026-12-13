@@ -26,7 +26,7 @@ configuration-storage = { git = "https://github.com/naviapps/configuration-stora
 
 The Rust crate builds bundled SQLite and needs a C toolchain for its target.
 
-For a macOS C client, run `mise exec -- make prepare-native` in the SDK checkout.
+For a macOS C client, run `mise run prepare-native` in the SDK checkout.
 Copy `CConfigurationStorage.framework` from the universal slice of
 `Artifacts/CConfigurationStorage.xcframework` with its retained notices.
 Include `<CConfigurationStorage/configuration_storage.h>` and link

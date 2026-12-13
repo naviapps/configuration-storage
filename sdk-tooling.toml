@@ -24,7 +24,11 @@ c_fixtures = ["crates/ffi/tests/c/abi.c", "fixtures/consumers/c/main.c"]
 commands = [
   ["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"],
   ["cargo", "fetch", "--locked"],
-  ["make", "check-distribution"],
+  ["sdk-tooling", "xcframework", "--ensure"],
+  ["mise", "run", "check-source"],
+  ["sdk-tooling", "quality", "check"],
+  ["sdk-tooling", "check-binding", "c"],
+  ["sdk-tooling", "rust-c-consumers"],
 ]
 
 [distribution.windows]
