@@ -21,5 +21,4 @@ jobs:
     uses: naviapps/sdk-tooling/.github/workflows/check-sdk.yml@578b2884a90d57462b28d8d00ef8656812dc891a
     with:
       platform: ${{ inputs.platform || 'all' }}
-      prepare-native: true
       windows: rust

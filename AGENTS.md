@@ -20,4 +20,4 @@ Never seed over an unreadable, missing selected, foreign or newer store. Retain
 old generations on restore. Copy raw SQLite families before automatic recovery;
 raw recovery captures are not verified logical backups. Read-only observation must
 not advance a host writer's baseline. Verify backup identity again on restore after
-host validation. C views borrow result owners; copy before freeing.
+host validation.

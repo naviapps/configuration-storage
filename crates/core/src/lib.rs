@@ -53,7 +53,7 @@ pub enum ErrorCode {
     StoreMissing,
     OwnerMismatch,
     InvalidStoredData,
-    /// The stored SQLite format version is unsupported, independent of the C ABI.
+    /// The stored SQLite format version is unsupported.
     UnsupportedFormatVersion,
     Conflict,
     Busy,
