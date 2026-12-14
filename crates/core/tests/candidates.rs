@@ -1,13 +1,16 @@
+#[cfg(feature = "legacy-sqlite")]
 #[path = "fixtures/legacy.rs"]
 mod legacy;
 
 use configuration_storage::{
     Configuration, ConfigurationStore, ErrorCode, MAXIMUM_CANDIDATES_PER_PAGE,
-    MAXIMUM_RAW_RECOVERY_BYTES, Snapshot,
 };
+#[cfg(feature = "legacy-sqlite")]
+use configuration_storage::{MAXIMUM_RAW_RECOVERY_BYTES, Snapshot};
+#[cfg(feature = "legacy-sqlite")]
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
@@ -27,6 +30,7 @@ fn store(root: &Path) -> ConfigurationStore {
     ConfigurationStore::open(configuration(root)).unwrap()
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn uninitialized_legacy(root: &Path) -> ConfigurationStore {
     fs::create_dir_all(root).unwrap();
     fs::write(root.join("store-owner"), OWNER).unwrap();
@@ -34,6 +38,7 @@ fn uninitialized_legacy(root: &Path) -> ConfigurationStore {
     ConfigurationStore::open_existing(configuration(root)).unwrap()
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn legacy_fixture(root: &Path, payload: &[u8]) -> (ConfigurationStore, String, Snapshot) {
     let store = uninitialized_legacy(root);
     let id = Uuid::new_v4().to_string();
@@ -86,6 +91,7 @@ fn unchanged(family: &[(PathBuf, Vec<u8>)]) {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn rollback_journal(file: &Path, super_name: Option<&str>) -> Vec<u8> {
     let db = fs::read(file).unwrap();
     let encoded = u16::from_be_bytes(db[16..18].try_into().unwrap());
@@ -110,6 +116,7 @@ fn rollback_journal(file: &Path, super_name: Option<&str>) -> Vec<u8> {
     journal
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn copied_standalone_rollback_recovery_preserves_the_original_journal() {
     let root = tempfile::tempdir().unwrap();
@@ -122,6 +129,7 @@ fn copied_standalone_rollback_recovery_preserves_the_original_journal() {
     unchanged(&original);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn live_and_copied_super_journal_references_are_refused_without_changing_evidence() {
     let root = tempfile::tempdir().unwrap();
@@ -427,7 +435,7 @@ fn missing_malformed_and_oversized_selectors_remain_unknown_without_adoption() {
 #[test]
 fn pagination_is_bounded_ordered_and_includes_only_regular_canonical_files() {
     let root = tempfile::tempdir().unwrap();
-    let writer = uninitialized_legacy(root.path());
+    let writer = store(root.path());
     fs::create_dir(root.path().join("Generations")).unwrap();
     let backups = root.path().join("Backups");
     fs::create_dir(&backups).unwrap();
@@ -543,6 +551,7 @@ fn invalid_ids_limits_and_missing_files_never_escape_the_managed_directory() {
     assert!(saved.payload.is_some());
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn corrupt_foreign_and_future_candidates_do_not_poison_other_references() {
     let root = tempfile::tempdir().unwrap();
@@ -586,6 +595,7 @@ fn corrupt_foreign_and_future_candidates_do_not_poison_other_references() {
     assert!(!root.path().join("Recovery").exists());
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn inspection_reads_committed_wal_without_touching_any_original_family_member() {
     let root = tempfile::tempdir().unwrap();
@@ -617,6 +627,7 @@ fn inspection_reads_committed_wal_without_touching_any_original_family_member() 
     db.close().unwrap();
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn oversized_raw_main_or_combined_family_is_rejected_before_materialization() {
     for (oversized_main, size) in [
@@ -923,6 +934,7 @@ fn retained_backup_can_restore_when_primary_and_selected_backup_are_damaged() {
     assert_eq!(fs::read_to_string(&marker).unwrap(), new_stem);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn fixed_name_backup_remains_inspectable_after_rebuild_and_selector_damage() {
     use configuration_storage::SnapshotCandidateSource::Backup;
@@ -983,6 +995,7 @@ fn fixed_name_backup_remains_inspectable_after_rebuild_and_selector_damage() {
     assert_eq!(family(&legacy), original);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn migration_exposes_verified_history_through_one_ordered_cursor() {
     use configuration_storage::SnapshotCandidateSource::Generation;

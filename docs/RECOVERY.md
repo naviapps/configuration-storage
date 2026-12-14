@@ -152,11 +152,16 @@ generation and payload. If checkpoint publication fails after the upgrade,
 that primary remains active and the previous backup is retained for retry or
 recovery. Checkpoint creation writes only native records.
 
-Opening a legacy store and loading its payload uses the legacy selection.
-SQLite recovers a privately verified copy, leaving its original file and sidecars
-in place. Legacy checkpoints can still be reviewed and restored. Once a native
-checkpoint is selected, losing that selector requires explicit recovery.
-Retained files in both formats remain available through candidate inspection.
+The `legacy-sqlite` Cargo feature reads legacy stores and checkpoints. SQLite
+recovers a privately verified copy, leaving its original file and sidecars in
+place. Once a native checkpoint is selected, losing that selector requires
+explicit recovery.
+
+The default build refuses legacy ownership and refuses to review or supersede
+a legacy checkpoint selection. It can still load and edit an initialized
+native primary while preserving the old checkpoint. Native stores list both
+formats as unverified candidate references. Reading a legacy candidate
+requires `legacy-sqlite`.
 
 ## Raw recovery limits
 

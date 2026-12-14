@@ -2,7 +2,7 @@
 use crate::{
     ConfigurationStore, ErrorCode, Failure, MAXIMUM_CANDIDATES_PER_PAGE, PreparedSnapshotRestore,
     Snapshot, SnapshotCandidate, SnapshotCandidatePage, SnapshotCandidateReference,
-    SnapshotCandidateSource, SnapshotSummary, SnapshotSummaryPage, database,
+    SnapshotCandidateSource, SnapshotSummary, SnapshotSummaryPage,
     filesystem::{self, LEGACY_BACKUP_FILE, LEGACY_BACKUP_STEM, Layout},
     native_snapshot,
 };
@@ -315,10 +315,13 @@ impl ConfigurationStore {
                 return Err(Failure::new(ErrorCode::SnapshotCandidateMissing));
             }
             let (snapshot, metadata) = match layout {
+                #[cfg(feature = "legacy-sqlite")]
                 Layout::Legacy => {
                     filesystem::check_raw_family_size(&path)?;
-                    database::read_captured(&path, &self.configuration, None)?
+                    crate::database::read_captured(&path, &self.configuration, None)?
                 }
+                #[cfg(not(feature = "legacy-sqlite"))]
+                Layout::Legacy => return Err(Failure::new(ErrorCode::LegacyMigrationRequired)),
                 Layout::Native => native_snapshot::read_with_metadata(&path, &self.configuration)?,
             };
             Ok((

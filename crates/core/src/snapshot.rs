@@ -40,6 +40,7 @@ impl<Payload: Into<Vec<u8>>> VerifiedSnapshot<Payload> {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 impl VerifiedSnapshot<&[u8]> {
     pub(crate) fn into_owned(self) -> VerifiedSnapshot {
         VerifiedSnapshot {

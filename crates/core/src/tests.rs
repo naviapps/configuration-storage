@@ -18,6 +18,7 @@ fn setup() -> (tempfile::TempDir, ConfigurationStore) {
     (directory, store)
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn setup_legacy(payload: &[u8]) -> (tempfile::TempDir, ConfigurationStore, Snapshot) {
     let directory = tempfile::tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
     let root = directory.path();
@@ -43,6 +44,7 @@ fn setup_legacy(payload: &[u8]) -> (tempfile::TempDir, ConfigurationStore, Snaps
     (directory, store, Snapshot::initialized(generation, payload))
 }
 
+#[cfg(feature = "legacy-sqlite")]
 pub(crate) fn install_legacy_checkpoint(root: &Path, versioned: bool) -> PathBuf {
     let layout = Layout::Legacy;
     let directory = root.join(layout.backups());
@@ -321,10 +323,11 @@ fn ownership_publication_preserves_complete_marker_after_directory_sync_failure(
     let root = tempfile::tempdir().unwrap();
     let marker = root.path().join("store-owner");
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o300)).unwrap();
-    let result = filesystem::publish_new(&marker, b"com.example.fixture");
+    let expected = b"v2:com.example.fixture";
+    let result = filesystem::publish_new(&marker, expected);
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(failure(result).code, ErrorCode::IoFailure);
-    assert_eq!(fs::read(&marker).unwrap(), b"com.example.fixture");
+    assert_eq!(fs::read(&marker).unwrap(), expected);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     let store = ConfigurationStore::open(configuration(root.path())).unwrap();
     assert_eq!(store.load().unwrap().generation, None);
@@ -777,6 +780,7 @@ fn unreviewed_primary_sidecars_expire_backup_rebuild_review_without_consuming_ev
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
     use sha2::{Digest, Sha256};
@@ -871,6 +875,7 @@ fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn desktop_metadata_keeps_legacy_backup_review_and_restore_available() {
     let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
@@ -907,6 +912,7 @@ fn desktop_metadata_keeps_legacy_backup_review_and_restore_available() {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn desktop_metadata_does_not_disambiguate_an_orphaned_versioned_family() {
     let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
@@ -978,6 +984,7 @@ fn candidate_metadata_distinguishes_dangling_and_invalid_backup_selectors() {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn legacy_fixed_checkpoint_remains_readable_and_is_retained_during_reconstruction() {
     let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
@@ -1021,6 +1028,7 @@ fn ordinary_checkpoint_rotation_does_not_accumulate_healthy_copies() {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn invalid_checkpoint_column_types_are_reconstructible_data_failures() {
     for value in ["42", "'not an opaque blob'"] {
@@ -1046,6 +1054,7 @@ fn invalid_checkpoint_column_types_are_reconstructible_data_failures() {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn verified_rows_require_unique_ownership_and_bounded_blob_payloads() {
     let (directory, store, _) = setup_legacy(b"small payload");
@@ -1251,6 +1260,7 @@ fn missing_or_invalid_selected_generation_never_seeds_an_empty_store() {
     assert_eq!(failure(store.load()).code, ErrorCode::InvalidStoredData);
     assert!(a.generation.is_some());
 }
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn foreign_owners_and_newer_schema_are_not_modified() {
     let (dir, store, _) = setup_legacy(b"value");
@@ -1472,6 +1482,7 @@ fn generated_subdirectories_cannot_redirect_storage_outside_its_root() {
     assert_eq!(fs::read_dir(foreign.path()).unwrap().count(), 0);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn valid_utf16_sqlite_envelope_can_be_read_and_updated() {
     let (dir, store, expected) = setup_legacy(b"original");
@@ -1524,6 +1535,7 @@ fn valid_utf16_sqlite_envelope_can_be_read_and_updated() {
     assert!(!dir.path().join("Recovery").exists());
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn unexpected_sqlite_schema_cannot_acknowledge_a_write() {
     for sql in [
@@ -1552,6 +1564,7 @@ fn unexpected_sqlite_schema_cannot_acknowledge_a_write() {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn unexpected_backup_trigger_cannot_change_restored_payload_or_generation() {
     let (dir, store, saved) = setup_legacy(b"retain");
@@ -1847,6 +1860,7 @@ fn recovery_capture_preserves_read_only_source_bytes_without_changing_its_permis
     );
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn a_live_backup_wal_is_captured_before_any_sqlite_read_or_replacement() {
     let (dir, store, saved) = setup_legacy(b"backup");
@@ -1881,6 +1895,7 @@ fn a_live_backup_wal_is_captured_before_any_sqlite_read_or_replacement() {
     external.close().unwrap();
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn reported_failure_keeps_the_only_pre_open_capture_of_each_selected_family() {
     for operation in ["load", "save", "create-backup"] {
@@ -1974,6 +1989,7 @@ fn unrelated_backup_entries_do_not_block_or_invalidate_reconstruction() {
     );
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn ambiguous_backup_review_still_binds_orphaned_managed_sidecars() {
     let (dir, store, saved) = setup_legacy(b"verified primary");
@@ -2013,6 +2029,7 @@ fn reconstruction_does_not_replace_a_damaged_selector_if_capture_failed() {
     );
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn oversized_legacy_sidecar_blocks_read_capture_and_restore_review_without_mutation() {
     let (dir, store, saved) = setup_legacy(b"verified primary");

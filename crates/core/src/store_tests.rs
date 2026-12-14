@@ -50,6 +50,7 @@ fn open_store(directory: impl Into<PathBuf>, owner: &str) -> ConfigurationStore 
     .unwrap()
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn open_legacy_store(
     directory: &Path,
     owner: &str,
@@ -79,6 +80,7 @@ fn backup_path(store: &ConfigurationStore) -> Result<PathBuf, Failure> {
     store.backup_path_at(store.root(), store.backup_revision()?.backup_layout)
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn write_legacy_row(writer: &rusqlite::Connection, payload: &[u8]) {
     let nonce = Uuid::new_v4().to_string();
     let checksum = crate::snapshot::payload_digest(payload);
@@ -90,6 +92,7 @@ fn write_legacy_row(writer: &rusqlite::Connection, payload: &[u8]) {
         .unwrap();
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn legacy_read_and_rejected_save_leave_the_owner_untouched() {
     let directory = tempfile::tempdir().unwrap();
@@ -125,6 +128,7 @@ fn legacy_read_and_rejected_save_leave_the_owner_untouched() {
     assert_eq!(fs::read(old_path).unwrap(), old_bytes);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn migration_reads_committed_wal_from_a_private_copy_and_fences_legacy_writes() {
     let directory = tempfile::tempdir().unwrap();
@@ -173,6 +177,7 @@ fn migration_reads_committed_wal_from_a_private_copy_and_fences_legacy_writes() 
     );
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn interrupted_migration_retries_from_the_authoritative_legacy_revision() {
     let directory = tempfile::tempdir().unwrap();
@@ -293,6 +298,7 @@ fn reconstruction_requires_a_capture_of_the_reviewed_damaged_marker() {
     );
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn reconstruction_rechecks_the_previous_checkpoint_after_staging_the_new_one() {
     for legacy in [false, true] {
@@ -1150,6 +1156,7 @@ fn backup_preparation_rejects_staged_marker_aba_with_two_stable_files() {
     assert_eq!(store.load().unwrap(), current);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn backup_preparation_rejects_staged_legacy_presence_aba() {
     for initially_present in [true, false] {

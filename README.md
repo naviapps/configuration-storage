@@ -19,8 +19,10 @@ revision. Replace `<FULL_PUBLISHED_COMMIT_SHA>` with its full commit SHA.
 configuration-storage = { git = "https://github.com/naviapps/configuration-storage.git", rev = "<FULL_PUBLISHED_COMMIT_SHA>" }
 ```
 
-New stores use a Rust snapshot format. The crate builds bundled SQLite for
-existing stores and needs a target C toolchain.
+The default build reads and writes Rust snapshots without SQLite. Enable the
+`legacy-sqlite` Cargo feature in a migration or recovery tool to read old SQLite
+stores and checkpoints. That feature builds bundled SQLite and needs a target
+C toolchain.
 
 ## Responsibility
 
@@ -74,10 +76,11 @@ unchanged. The opaque generation binds the stored write UUID, owner and
 verified payload digest. Saving identical bytes with the current generation
 retains it.
 
-For a legacy SQLite store, the first accepted save, approved restore, or
+With `legacy-sqlite` enabled, the first accepted save, approved restore, or
 checkpoint write selects a native snapshot. Saving identical bytes or converting
 for a checkpoint keeps the editing generation. Opening or observing a store
-leaves its format alone.
+leaves its format alone. The default build reports `LegacyMigrationRequired`
+when opening a legacy store or reviewing a legacy checkpoint.
 See [storage upgrade](docs/RECOVERY.md#storage-upgrade) for file retention
 and older-writer behavior.
 

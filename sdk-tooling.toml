@@ -19,5 +19,16 @@ commands = [
   ["rustup", "target", "add", "x86_64-pc-windows-msvc"],
   ["cargo", "fetch", "--locked", "--target", "x86_64-pc-windows-msvc"],
   ["cargo", "test", "--workspace", "--locked", "--offline", "--target", "x86_64-pc-windows-msvc"],
+  [
+    "cargo",
+    "test",
+    "--workspace",
+    "--features",
+    "legacy-sqlite",
+    "--locked",
+    "--offline",
+    "--target",
+    "x86_64-pc-windows-msvc",
+  ],
   ["sdk-tooling", "rust-c-consumers", "--language", "rust", "--windows-architecture", "x64"],
 ]

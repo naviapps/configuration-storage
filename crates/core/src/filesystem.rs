@@ -29,6 +29,13 @@ pub(crate) enum Layout {
 }
 
 impl Layout {
+    pub(crate) fn require_decoder(self) -> Result<Self, Failure> {
+        if self == Self::Legacy && !cfg!(feature = "legacy-sqlite") {
+            return Err(Failure::new(ErrorCode::LegacyMigrationRequired));
+        }
+        Ok(self)
+    }
+
     pub(crate) fn generations(self) -> &'static str {
         match self {
             Self::Legacy => "Generations",
@@ -576,6 +583,7 @@ pub(crate) fn preserve_family(path: &Path, root: &Path) -> Result<PathBuf, Failu
 }
 
 /// Refuse oversized or non-regular managed members before SQLite sees them.
+#[cfg(feature = "legacy-sqlite")]
 pub(crate) fn check_raw_family_size(path: &Path) -> Result<(), Failure> {
     let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
     for member in family_paths(path) {

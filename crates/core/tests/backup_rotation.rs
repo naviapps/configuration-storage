@@ -1,9 +1,11 @@
+#[cfg(feature = "legacy-sqlite")]
 #[path = "fixtures/legacy.rs"]
 mod legacy;
 
 use configuration_storage::{
     BackupSnapshot, CheckpointAction, Configuration, ConfigurationStore, ErrorCode, Failure,
 };
+#[cfg(feature = "legacy-sqlite")]
 use rusqlite::{Connection, params};
 use std::{
     fs,
@@ -40,12 +42,14 @@ fn checkpoint(store: &ConfigurationStore, generation: &str) -> BackupSnapshot {
     store.create_backup(generation, &preparation.token).unwrap()
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn legacy_database(path: &Path, payload: &[u8]) {
     legacy::create(path, OWNER, &Uuid::new_v4().to_string(), payload)
         .close()
         .unwrap();
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn legacy_primary(root: &Path, payload: &[u8]) -> PathBuf {
     let id = Uuid::new_v4().to_string();
     fs::write(root.join("store-owner"), OWNER).unwrap();
@@ -57,10 +61,12 @@ fn legacy_primary(root: &Path, payload: &[u8]) -> PathBuf {
     path
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn legacy_backup_path(root: &Path) -> PathBuf {
     root.join("Backups/snapshot.sqlite")
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn replace_legacy_payload(connection: &Connection, payload: &[u8]) {
     connection
         .execute(
@@ -70,6 +76,7 @@ fn replace_legacy_payload(connection: &Connection, payload: &[u8]) {
         .unwrap();
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn legacy_checkpoint_keeps_the_verified_row_without_copying_unused_pages() {
     let fixture = tempfile::tempdir().unwrap();
@@ -245,6 +252,7 @@ fn checkpoint_refresh_preserves_rejected_bytes_and_binds_reconstruction_to_revie
     assert_eq!(store.load().unwrap(), current);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn legacy_checkpoint_invalidates_reviewed_absence_and_is_superseded_by_native_checkpoint() {
     let fixture = tempfile::tempdir().unwrap();
@@ -412,6 +420,7 @@ fn primary_changes_after_review_reject_rotation_without_touching_backup() {
     assert_eq!(fs::read(path).unwrap(), raw);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn legacy_payload_change_with_the_same_nonce_invalidates_checkpoint_review_and_generation() {
     let fixture = tempfile::tempdir().unwrap();
@@ -575,6 +584,7 @@ fn byte_identical_link_target_cannot_bypass_backup_revision_checks() {
     assert_eq!(store.load().unwrap(), current);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn legacy_no_op_requires_unchanged_raw_backup_even_when_payload_and_generation_match() {
     let fixture = tempfile::tempdir().unwrap();

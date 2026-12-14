@@ -1,3 +1,4 @@
+#[cfg(feature = "legacy-sqlite")]
 #[path = "fixtures/legacy.rs"]
 mod legacy;
 
@@ -308,6 +309,7 @@ fn malformed_selection_is_rejected_on_load_without_replacing_saved_bytes() {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn legacy_admission_defers_sqlite_reads_and_preserves_the_corrupt_original() {
     let parent = fixture();

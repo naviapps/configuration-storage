@@ -2,9 +2,10 @@ use configuration_storage::{
     Configuration, ConfigurationStore, ErrorCode, MAXIMUM_PAYLOAD_BYTES, read_recovery_copy,
     validate_recovery_copy_configuration, write_recovery_copy,
 };
+#[cfg(feature = "legacy-sqlite")]
+use std::io::ErrorKind;
 use std::{
     fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -25,12 +26,14 @@ fn selected(root: &Path) -> PathBuf {
     ))
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn family_member(database: &Path, suffix: &str) -> PathBuf {
     let mut path = database.as_os_str().to_os_string();
     path.push(suffix);
     path.into()
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn legacy_family_bytes(database: &Path) -> [Option<Vec<u8>>; 4] {
     ["", "-journal", "-wal", "-shm"].map(|suffix| match fs::read(family_member(database, suffix)) {
         Ok(bytes) => Some(bytes),
@@ -601,6 +604,7 @@ fn raw_damage_after_review_is_not_accepted_by_the_old_token() {
     );
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn a_legacy_journal_change_invalidates_restore_without_mutating_the_family() {
     let directory = tempfile::tempdir().unwrap();

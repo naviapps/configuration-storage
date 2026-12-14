@@ -5,8 +5,8 @@ For installation and explicit writes, see the [overview](../README.md).
 
 ## Setup and checks
 
-Use the [pinned Rust toolchain](../rust-toolchain.toml) and a C compiler for
-the bundled SQLite compatibility reader. Review [mise.toml](../mise.toml)
+Use the [pinned Rust toolchain](../rust-toolchain.toml). The legacy migration
+tests also need a C compiler for bundled SQLite. Review [mise.toml](../mise.toml)
 before installing its tools.
 
 ```sh
@@ -17,9 +17,9 @@ mise run check
 ```
 
 `mise run check` and `mise run check-source` run formatting, Clippy and offline
-tests with the locked dependencies. For a faster check while editing, run
-`cargo check --workspace --all-targets --locked --offline`. The storage crate
-and its recovery tests live in `crates/core/`.
+tests in both the default and `legacy-sqlite` builds. For a faster check while
+editing, run `cargo check --workspace --all-targets --locked --offline`. The
+storage crate and its recovery tests live in `crates/core/`.
 
 The [SDK workflow](../.github/workflows/check.yml) runs Rust checks on macOS and
 Windows x64, and checks Markdown format and local links. Manual runs can
@@ -34,8 +34,9 @@ mise run sdk-tooling -- rust-c-consumers --language rust
 ```
 
 The fixture resolves a fresh Cargo lock at the exact SDK commit and tests
-opaque bytes, generation conflicts and backup rotation. The check exercises
-local Git delivery and uses the public registry for dependency resolution.
+opaque bytes, generation conflicts and backup rotation in the default build.
+The check exercises local Git delivery and uses the public registry for
+dependency resolution.
 
 If the checkout is shallow, provide a complete local repository or bundle
 containing its exact commit:

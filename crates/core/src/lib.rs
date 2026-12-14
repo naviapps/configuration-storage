@@ -1,5 +1,6 @@
 //! Opaque configuration snapshots with transactional writes and non-destructive recovery.
 mod candidates;
+#[cfg(feature = "legacy-sqlite")]
 mod database;
 mod filesystem;
 mod native_snapshot;
@@ -51,6 +52,8 @@ pub enum ErrorCode {
     InvalidStoredData,
     /// The stored snapshot format or container version is unsupported.
     UnsupportedFormatVersion,
+    /// A legacy SQLite store or checkpoint requires the `legacy-sqlite` feature.
+    LegacyMigrationRequired,
     Conflict,
     Busy,
     NotInitialized,
@@ -88,6 +91,7 @@ impl From<std::io::Error> for Failure {
         Self::new(ErrorCode::IoFailure)
     }
 }
+#[cfg(feature = "legacy-sqlite")]
 impl From<rusqlite::Error> for Failure {
     fn from(error: rusqlite::Error) -> Self {
         use rusqlite::ErrorCode as SqliteCode;
@@ -192,7 +196,7 @@ pub struct SnapshotSummaryPage<T> {
     pub next_cursor: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-sqlite"))]
 #[path = "../tests/fixtures/legacy.rs"]
 mod legacy_fixture;
 #[cfg(test)]

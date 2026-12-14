@@ -1,8 +1,8 @@
+#[cfg(feature = "legacy-sqlite")]
+use crate::database::{self, SnapshotRead};
 use crate::{
     BackupPreparation, BackupSnapshot, Configuration, ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES,
-    Snapshot,
-    database::{self, SnapshotRead},
-    digest_hex,
+    Snapshot, digest_hex,
     filesystem::{self, Layout},
     hash_length_prefixed, native_snapshot,
     snapshot::VerifiedSnapshot,
@@ -117,10 +117,10 @@ impl ConfigurationStore {
         let marker = self.root().join(OWNER_MARKER);
         let check_owner = || -> Result<(), Failure> {
             let owner = filesystem::small_file(&marker)?;
-            if owner == self.configuration.owner.as_bytes()
-                || owner == self.native_owner().as_bytes()
-            {
+            if owner == self.native_owner().as_bytes() {
                 Ok(())
+            } else if owner == self.configuration.owner.as_bytes() {
+                Layout::Legacy.require_decoder().map(drop)
             } else {
                 Err(Failure::new(ErrorCode::OwnerMismatch))
             }
@@ -176,7 +176,7 @@ impl ConfigurationStore {
         if owner != self.configuration.owner.as_bytes() {
             return Err(Failure::new(ErrorCode::OwnerMismatch));
         }
-        Ok(layout)
+        layout.require_decoder()
     }
 
     fn lock_existing(&self) -> Result<fs::File, Failure> {
@@ -281,6 +281,7 @@ impl ConfigurationStore {
                     | ErrorCode::OwnerMismatch
                     | ErrorCode::RawRecoveryLimitExceeded
                     | ErrorCode::UnsupportedFormatVersion
+                    | ErrorCode::LegacyMigrationRequired
             )
         {
             error.recovery_directory = filesystem::preserve_family(path, self.root()).ok();
@@ -291,11 +292,14 @@ impl ConfigurationStore {
         &self,
         path: &Path,
         layout: Layout,
-        expected_family: Option<[u8; 32]>,
+        _expected_family: Option<[u8; 32]>,
     ) -> Result<VerifiedSnapshot, Failure> {
         match layout {
-            Layout::Legacy => database::read_captured(path, &self.configuration, expected_family)
+            #[cfg(feature = "legacy-sqlite")]
+            Layout::Legacy => database::read_captured(path, &self.configuration, _expected_family)
                 .map(|(row, _)| row),
+            #[cfg(not(feature = "legacy-sqlite"))]
+            Layout::Legacy => Err(Failure::new(ErrorCode::LegacyMigrationRequired)),
             Layout::Native => native_snapshot::read(path, &self.configuration),
         }
         .map_err(|error| self.preserve_error(error, path))
@@ -666,12 +670,15 @@ impl ConfigurationStore {
             });
         }
         let snapshot = match revision.backup_layout {
+            #[cfg(feature = "legacy-sqlite")]
             Layout::Legacy => database::with_snapshot(
                 &captured,
                 &self.configuration,
                 current.map_or(SnapshotRead::VerifiedReadOnly, SnapshotRead::CheckpointOf),
                 |row, matches| Ok(project(row.generation, row.payload, matches)),
             ),
+            #[cfg(not(feature = "legacy-sqlite"))]
+            Layout::Legacy => Err(Failure::new(ErrorCode::LegacyMigrationRequired)),
             Layout::Native => native_snapshot::read(&captured, &self.configuration).map(|row| {
                 let matches = current.is_some_and(|current| {
                     current.generation == row.generation && current.payload == row.payload
@@ -875,7 +882,8 @@ impl ConfigurationStore {
         reservation: Option<&OsStr>,
     ) -> Result<BackupRevision, Failure> {
         let primary_layout = self.layout()?;
-        let backup_layout = filesystem::backup_layout(self.root(), reservation, primary_layout)?;
+        let backup_layout = filesystem::backup_layout(self.root(), reservation, primary_layout)?
+            .require_decoder()?;
         Ok(BackupRevision {
             primary_layout,
             backup_layout,
@@ -906,12 +914,15 @@ impl ConfigurationStore {
         // Foreign owners and newer formats can still be readable with a journal or WAL.
         // SQLite may recover only this verified private copy, leaving the old family intact.
         let reviewed = match layout {
+            #[cfg(feature = "legacy-sqlite")]
             Layout::Legacy => database::with_snapshot(
                 &captured,
                 &self.configuration,
                 SnapshotRead::InspectionCopy,
                 |_, _| Ok(()),
             ),
+            #[cfg(not(feature = "legacy-sqlite"))]
+            Layout::Legacy => Err(Failure::new(ErrorCode::LegacyMigrationRequired)),
             Layout::Native => native_snapshot::read(&captured, &self.configuration).map(drop),
         };
         match reviewed {
@@ -977,6 +988,7 @@ impl ConfigurationStore {
         let revision = filesystem::selection_fingerprint_at(self.root(), self.layout()?)?;
         Ok(self.restore_token(payload, &revision))
     }
+
     fn restore_token(&self, payload: &[u8], revision: &filesystem::SelectionFingerprint) -> String {
         let mut token = Sha256::new();
         token.update(b"configuration-storage-host-restore-v1\0");

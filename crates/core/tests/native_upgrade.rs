@@ -1,7 +1,11 @@
+#[cfg(feature = "legacy-sqlite")]
 #[path = "fixtures/legacy.rs"]
 mod legacy;
 
-use configuration_storage::{Configuration, ConfigurationStore, ErrorCode};
+#[cfg(feature = "legacy-sqlite")]
+use configuration_storage::ErrorCode;
+use configuration_storage::{Configuration, ConfigurationStore};
+#[cfg(feature = "legacy-sqlite")]
 use rusqlite::Connection;
 use std::{
     fs,
@@ -10,8 +14,11 @@ use std::{
 use uuid::Uuid;
 
 const OWNER: &str = "native-upgrade.tests";
+#[cfg(feature = "legacy-sqlite")]
 const LEGACY_ID: &str = "32fe54b4-8f62-46ca-9012-07f11ec9483d";
+#[cfg(feature = "legacy-sqlite")]
 const LEGACY_BACKUP_ID: &str = "9d9b5028-3cc1-4444-b7e1-4352dd509946";
+#[cfg(feature = "legacy-sqlite")]
 const FAMILY_SUFFIXES: [&str; 4] = ["", "-journal", "-wal", "-shm"];
 
 fn configuration(root: &Path) -> Configuration {
@@ -22,6 +29,7 @@ fn configuration(root: &Path) -> Configuration {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn legacy_root(root: &Path) -> PathBuf {
     fs::write(root.join("store-owner"), OWNER).unwrap();
     fs::write(root.join("store.lock"), []).unwrap();
@@ -30,20 +38,24 @@ fn legacy_root(root: &Path) -> PathBuf {
     root.join("Generations").join(format!("{LEGACY_ID}.sqlite"))
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn legacy_database(path: &Path, payload: &[u8]) -> Connection {
     legacy::create(path, OWNER, &Uuid::new_v4().to_string(), payload)
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn write_legacy_row(database: &Connection, payload: &[u8]) {
     legacy::write(database, OWNER, &Uuid::new_v4().to_string(), payload);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn family_member(database: &Path, suffix: &str) -> PathBuf {
     let mut name = database.file_name().unwrap().to_owned();
     name.push(suffix);
     database.with_file_name(name)
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn family_bytes(database: &Path) -> [Option<Vec<u8>>; 4] {
     FAMILY_SUFFIXES.map(|suffix| {
         let path = family_member(database, suffix);
@@ -55,6 +67,7 @@ fn family_bytes(database: &Path) -> [Option<Vec<u8>>; 4] {
     })
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn write_family(database: &Path, bytes: &[Option<Vec<u8>>; 4]) {
     for (suffix, bytes) in FAMILY_SUFFIXES.into_iter().zip(bytes) {
         if let Some(bytes) = bytes {
@@ -63,6 +76,7 @@ fn write_family(database: &Path, bytes: &[Option<Vec<u8>>; 4]) {
     }
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn assert_family_unchanged(database: &Path, expected: &[Option<Vec<u8>>; 4]) {
     for ((suffix, actual), before) in FAMILY_SUFFIXES
         .into_iter()
@@ -85,6 +99,7 @@ fn selected_native(root: &Path, selector: &str, directory: &str) -> PathBuf {
     selected
 }
 
+#[cfg(feature = "legacy-sqlite")]
 fn assert_upgrade_has_not_started(root: &Path) {
     assert_eq!(
         fs::read(root.join("store-owner")).unwrap(),
@@ -134,6 +149,7 @@ fn new_writes_and_checkpoints_select_native_snapshots() {
     assert_eq!(reopened.read_backup().unwrap().snapshot, saved);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn first_checkpoint_upgrades_to_native_without_writing_legacy_files() {
     let directory = tempfile::tempdir().unwrap();
@@ -178,6 +194,7 @@ fn first_checkpoint_upgrades_to_native_without_writing_legacy_files() {
     assert_eq!(store.read_backup().unwrap().snapshot, original);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn wal_upgrade_keeps_the_sqlite_family_and_legacy_backup_intact() {
     let directory = tempfile::tempdir().unwrap();
@@ -292,6 +309,7 @@ fn wal_upgrade_keeps_the_sqlite_family_and_legacy_backup_intact() {
     assert_family_unchanged(&backup_path, &backup_family);
 }
 
+#[cfg(feature = "legacy-sqlite")]
 #[test]
 fn restoring_a_legacy_backup_recovers_a_hot_journal_on_a_copy() {
     let directory = tempfile::tempdir().unwrap();

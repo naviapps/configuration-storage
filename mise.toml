@@ -29,6 +29,8 @@ run = [
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
   "cargo test --workspace --locked --offline",
+  "cargo clippy --workspace --all-targets --features legacy-sqlite --locked --offline -- -D warnings",
+  "cargo test --workspace --features legacy-sqlite --locked --offline",
 ]
 
 [tasks.check-distribution]
