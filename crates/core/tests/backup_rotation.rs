@@ -99,8 +99,7 @@ fn legacy_checkpoint_keeps_the_verified_row_without_copying_unused_pages() {
     assert_eq!(saved.snapshot, current);
     assert_eq!(store.read_backup().unwrap(), saved);
     assert_eq!(fs::read(&primary).unwrap(), source_bytes);
-    let backup_id = fs::read_to_string(root.join("active-backup")).unwrap();
-    let backup = root.join("Backups").join(format!("{backup_id}.sqlite"));
+    let backup = backup_path(root);
     assert!(fs::metadata(backup).unwrap().len() < source_bytes.len() as u64);
 }
 

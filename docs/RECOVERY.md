@@ -139,13 +139,18 @@ New stores write `GenerationsV2/<UUID>.snapshot` and select it through
 with the same selector. The native record contains the owner identity, write nonce,
 length and SHA-256 that binds the record to its opaque payload.
 
-The first accepted save or approved restore upgrades a legacy SQLite primary under
-the same `store.lock`. Rust writes and verifies a native snapshot and its selector
+The first accepted save, approved restore, or checkpoint write upgrades a legacy
+SQLite primary under the same `store.lock`. Rust writes and verifies a native snapshot and its selector
 before atomically updating `store-owner` to the native format. The versioned
 owner marker determines which selection is authoritative. An interruption before
 that change leaves the legacy selection authoritative. An interruption after
 it leaves the verified native selection in charge. A stale older writer cannot
 select a native file. Keep older application versions closed during upgrade.
+
+Before refreshing a checkpoint, the upgrade preserves the primary's editing
+generation and payload. If checkpoint publication fails after the upgrade,
+that primary remains active and the previous backup is retained for retry or
+recovery. Checkpoint creation writes only native records.
 
 Opening a legacy store and loading its payload uses the legacy selection.
 SQLite recovers a privately verified copy, leaving its original file and sidecars

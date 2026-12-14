@@ -2,7 +2,7 @@ use crate::{
     Configuration, ErrorCode, Failure,
     snapshot::{VerifiedSnapshot, editing_generation, payload_digest},
 };
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params, types::ValueRef};
+use rusqlite::{Connection, OpenFlags, params, types::ValueRef};
 use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -35,7 +35,7 @@ fn refuse_external_journal(path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-pub(crate) fn open(path: &Path, write: bool) -> Result<Connection, Failure> {
+fn open(path: &Path, write: bool) -> Result<Connection, Failure> {
     crate::filesystem::regular(path)?;
     crate::filesystem::check_raw_family_size(path)?;
     refuse_external_journal(path)?;
@@ -48,122 +48,8 @@ pub(crate) fn open(path: &Path, write: bool) -> Result<Connection, Failure> {
         },
     )?;
     connection.busy_timeout(Duration::from_millis(100))?;
-    if write {
-        connection.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;")?;
-    }
     Ok(connection)
 }
-/// Initializes a file exclusively reserved by the caller, without creating a missing path.
-#[cfg(test)]
-pub(crate) fn initialize(
-    path: &Path,
-    configuration: &Configuration,
-    payload: &[u8],
-) -> Result<String, Failure> {
-    initialize_database(path, |transaction| {
-        write(transaction, configuration, payload)
-    })
-}
-
-/// A checkpoint retains the exact editing identity of the verified source.
-pub(crate) fn initialize_checkpoint(
-    path: &Path,
-    configuration: &Configuration,
-    source: &VerifiedSnapshot,
-) -> Result<(), Failure> {
-    initialize_database(path, |transaction| {
-        let changed = write_row(
-            transaction,
-            configuration,
-            &source.payload,
-            &source.nonce,
-            &source.checksum,
-        )?;
-        if changed != 1 {
-            return Err(Failure::new(ErrorCode::InvalidStoredData));
-        }
-        Ok(())
-    })?;
-    crate::filesystem::sync_file(path)
-}
-
-fn initialize_database<T>(
-    path: &Path,
-    write: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    let mut connection = open(path, true)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute_batch(STORE_SCHEMA)?;
-    transaction.execute_batch("PRAGMA user_version=1;")?;
-    let result = write(&transaction)?;
-    transaction.commit()?;
-    connection.close().map_err(|(_, error)| error)?;
-    Ok(result)
-}
-
-#[cfg(test)]
-fn write(
-    transaction: &Transaction<'_>,
-    configuration: &Configuration,
-    payload: &[u8],
-) -> Result<String, Failure> {
-    let nonce = Uuid::new_v4().to_string();
-    let checksum = payload_digest(payload);
-    let changed = write_row(transaction, configuration, payload, &nonce, &checksum)?;
-    accepted_write(
-        transaction,
-        configuration,
-        &editing_generation(&configuration.owner, &nonce, &checksum),
-        payload,
-        &checksum,
-        changed,
-    )
-}
-
-fn write_row(
-    transaction: &Transaction<'_>,
-    configuration: &Configuration,
-    payload: &[u8],
-    nonce: &str,
-    checksum: &str,
-) -> Result<usize, Failure> {
-    // Within this transaction the caller either created the table or verified its single row.
-    Ok(transaction.execute(
-        "INSERT INTO store_state VALUES(1,?1,?2,?3,?4)
-         ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,
-                                     payload=excluded.payload, digest=excluded.digest",
-        params![configuration.owner, nonce, payload, checksum],
-    )?)
-}
-
-/// Check the stored envelope inside the write transaction before acknowledging it.
-#[cfg(test)]
-pub(crate) fn accepted_write(
-    transaction: &Transaction<'_>,
-    configuration: &Configuration,
-    expected_generation: &str,
-    expected_payload: &[u8],
-    expected_checksum: &str,
-    changed: usize,
-) -> Result<String, Failure> {
-    if changed != 1 {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
-    }
-    read(
-        transaction,
-        configuration,
-        |payload, checksum| {
-            (payload == expected_payload && checksum == expected_checksum).then_some(())
-        },
-        |row, ()| {
-            if row.generation != expected_generation {
-                return Err(Failure::new(ErrorCode::InvalidStoredData));
-            }
-            Ok(row.generation)
-        },
-    )
-}
-
 fn read<T, V>(
     connection: &Connection,
     configuration: &Configuration,

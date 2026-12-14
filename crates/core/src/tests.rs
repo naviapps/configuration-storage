@@ -28,12 +28,36 @@ fn setup_legacy(payload: &[u8]) -> (tempfile::TempDir, ConfigurationStore, Snaps
     fs::create_dir(&generations).unwrap();
     let id = uuid::Uuid::new_v4().to_string();
     let path = generations.join(Layout::Legacy.snapshot_filename(&id));
-    fs::File::create(&path).unwrap();
-    let generation = database::initialize(&path, &configuration, payload).unwrap();
+    let nonce = uuid::Uuid::new_v4().to_string();
+    legacy_fixture::create(&path, &configuration.owner, &nonce, payload)
+        .close()
+        .unwrap();
+    let generation = snapshot::editing_generation(
+        &configuration.owner,
+        &nonce,
+        &legacy_fixture::checksum(payload),
+    );
     fs::write(root.join(Layout::Legacy.active_generation()), id).unwrap();
     drop(lease);
     let store = ConfigurationStore::open_existing(configuration).unwrap();
     (directory, store, Snapshot::initialized(generation, payload))
+}
+
+pub(crate) fn install_legacy_checkpoint(root: &Path, versioned: bool) -> PathBuf {
+    let layout = Layout::Legacy;
+    let directory = root.join(layout.backups());
+    fs::create_dir(&directory).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = if versioned {
+        directory.join(layout.snapshot_filename(&id))
+    } else {
+        directory.join(filesystem::LEGACY_BACKUP_FILE)
+    };
+    fs::copy(selected(root), &path).unwrap();
+    if versioned {
+        fs::write(root.join(layout.active_backup()), id).unwrap();
+    }
+    path
 }
 
 fn store_layout(root: &Path) -> Layout {
@@ -773,15 +797,8 @@ fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
         ] {
             let (dir, store, saved) = setup_legacy(b"valid primary");
             let generation = saved.generation.as_deref().unwrap();
-            checkpoint(&store, generation).unwrap();
             let selector = dir.path().join("active-backup");
-            let mut path = checkpoint_path(dir.path());
-            if legacy {
-                let fixed = dir.path().join("Backups/snapshot.sqlite");
-                fs::rename(path, &fixed).unwrap();
-                fs::remove_file(&selector).unwrap();
-                path = fixed;
-            }
+            let path = install_legacy_checkpoint(dir.path(), !legacy);
             if desktop_metadata {
                 fs::write(dir.path().join("Backups/.DS_Store"), b"desktop metadata").unwrap();
             }
@@ -858,11 +875,8 @@ fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
 fn desktop_metadata_keeps_legacy_backup_review_and_restore_available() {
     let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
     let generation = saved.generation.as_deref().unwrap();
-    checkpoint(&store, generation).unwrap();
-    let directory = dir.path().join("Backups");
-    let legacy = directory.join("snapshot.sqlite");
-    fs::rename(checkpoint_path(dir.path()), &legacy).unwrap();
-    fs::remove_file(dir.path().join("active-backup")).unwrap();
+    let legacy = install_legacy_checkpoint(dir.path(), false);
+    let directory = legacy.parent().unwrap();
     let original = fs::read(&legacy).unwrap();
     let expected = store.read_backup().unwrap();
     let rotation = store.prepare_backup(generation).unwrap();
@@ -884,14 +898,10 @@ fn desktop_metadata_keeps_legacy_backup_review_and_restore_available() {
             .any(|candidate| candidate.id == "backup:snapshot"
                 && candidate.is_selected == Some(true))
     );
-    assert_eq!(
-        store.create_backup(generation, &rotation.token).unwrap(),
-        expected
-    );
     let restored = store.restore_backup(&expected.token).unwrap();
     assert_eq!(restored.payload, saved.payload);
     assert_ne!(restored.generation, saved.generation);
-    assert_eq!(fs::read(legacy).unwrap(), original);
+    assert_eq!(fs::read(&legacy).unwrap(), original);
     for name in metadata {
         assert_eq!(fs::read(directory.join(name)).unwrap(), name.as_bytes());
     }
@@ -901,8 +911,7 @@ fn desktop_metadata_keeps_legacy_backup_review_and_restore_available() {
 fn desktop_metadata_does_not_disambiguate_an_orphaned_versioned_family() {
     let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
     let generation = saved.generation.as_deref().unwrap();
-    checkpoint(&store, generation).unwrap();
-    let path = checkpoint_path(dir.path());
+    let path = install_legacy_checkpoint(dir.path(), true);
     let directory = path.parent().unwrap();
     let legacy = directory.join("snapshot.sqlite");
     fs::rename(&path, &legacy).unwrap();
@@ -973,11 +982,7 @@ fn candidate_metadata_distinguishes_dangling_and_invalid_backup_selectors() {
 fn legacy_fixed_checkpoint_remains_readable_and_is_retained_during_reconstruction() {
     let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
     let generation = saved.generation.as_deref().unwrap();
-    checkpoint(&store, generation).unwrap();
-    let versioned = checkpoint_path(dir.path());
-    let legacy = dir.path().join("Backups/snapshot.sqlite");
-    fs::rename(versioned, &legacy).unwrap();
-    fs::remove_file(dir.path().join("active-backup")).unwrap();
+    let legacy = install_legacy_checkpoint(dir.path(), false);
     let metadata = dir.path().join("Backups/desktop.ini");
     fs::write(&metadata, b"desktop metadata").unwrap();
     let original = fs::read(&legacy).unwrap();
@@ -1021,8 +1026,7 @@ fn invalid_checkpoint_column_types_are_reconstructible_data_failures() {
     for value in ["42", "'not an opaque blob'"] {
         let (dir, store, saved) = setup_legacy(b"validated primary");
         let generation = saved.generation.as_deref().unwrap();
-        checkpoint(&store, generation).unwrap();
-        let old = checkpoint_path(dir.path());
+        let old = install_legacy_checkpoint(dir.path(), true);
         let connection = rusqlite::Connection::open(&old).unwrap();
         connection
             .execute_batch(&format!("UPDATE store_state SET payload={value}"))
@@ -1551,8 +1555,8 @@ fn unexpected_sqlite_schema_cannot_acknowledge_a_write() {
 #[test]
 fn unexpected_backup_trigger_cannot_change_restored_payload_or_generation() {
     let (dir, store, saved) = setup_legacy(b"retain");
-    let backup = checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
-    let path = checkpoint_path(dir.path());
+    let path = install_legacy_checkpoint(dir.path(), true);
+    let backup = store.read_backup().unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch(
@@ -1572,40 +1576,6 @@ fn unexpected_backup_trigger_cannot_change_restored_payload_or_generation() {
     assert_eq!(selected(dir.path()), selected_before);
     assert_eq!(store.load().unwrap(), saved);
     assert_eq!(fs::read(path).unwrap(), before);
-}
-
-#[test]
-fn accepted_writes_require_one_row_and_the_actual_expected_snapshot() {
-    let (dir, store, saved) = setup_legacy(b"retain");
-    let path = selected(dir.path());
-    let mut connection = database::open(&path, true).unwrap();
-    let transaction = connection.transaction().unwrap();
-    let generation = saved.generation.as_deref().unwrap();
-    let checksum = snapshot::payload_digest(b"retain");
-    for (id, expected_generation, expected_payload, expected_checksum) in [
-        (2, generation, b"retain".as_slice(), checksum.as_str()),
-        (1, generation, b"different".as_slice(), checksum.as_str()),
-        (1, generation, b"retain".as_slice(), &"0".repeat(64)),
-        (1, "different", b"retain".as_slice(), checksum.as_str()),
-    ] {
-        let changed = transaction
-            .execute("UPDATE store_state SET payload=payload WHERE id=?1", [id])
-            .unwrap();
-        assert_eq!(
-            failure(database::accepted_write(
-                &transaction,
-                &configuration(dir.path()),
-                expected_generation,
-                expected_payload,
-                expected_checksum,
-                changed
-            ))
-            .code,
-            ErrorCode::InvalidStoredData
-        );
-    }
-    transaction.rollback().unwrap();
-    assert_eq!(store.load().unwrap(), saved);
 }
 
 #[test]
@@ -1880,9 +1850,8 @@ fn recovery_capture_preserves_read_only_source_bytes_without_changing_its_permis
 #[test]
 fn a_live_backup_wal_is_captured_before_any_sqlite_read_or_replacement() {
     let (dir, store, saved) = setup_legacy(b"backup");
-    checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+    let path = install_legacy_checkpoint(dir.path(), true);
     let newer = store.save(saved.generation.as_deref(), b"newer").unwrap();
-    let path = checkpoint_path(dir.path());
     let external = rusqlite::Connection::open(&path).unwrap();
     external
         .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
@@ -2009,7 +1978,7 @@ fn unrelated_backup_entries_do_not_block_or_invalidate_reconstruction() {
 fn ambiguous_backup_review_still_binds_orphaned_managed_sidecars() {
     let (dir, store, saved) = setup_legacy(b"verified primary");
     let generation = saved.generation.as_deref().unwrap();
-    checkpoint(&store, generation).unwrap();
+    install_legacy_checkpoint(dir.path(), true);
     let marker = dir.path().join("active-backup");
     fs::remove_file(&marker).unwrap();
     let token = store.prepare_backup_rebuild(generation).unwrap();
@@ -2048,7 +2017,7 @@ fn reconstruction_does_not_replace_a_damaged_selector_if_capture_failed() {
 fn oversized_legacy_sidecar_blocks_read_capture_and_restore_review_without_mutation() {
     let (dir, store, saved) = setup_legacy(b"verified primary");
     let generation = saved.generation.as_deref().unwrap();
-    checkpoint(&store, generation).unwrap();
+    install_legacy_checkpoint(dir.path(), true);
     let primary = selected(dir.path());
     let original = fs::read(&primary).unwrap();
     let marker = fs::read(dir.path().join("active-generation")).unwrap();

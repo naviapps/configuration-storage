@@ -74,9 +74,10 @@ unchanged. The opaque generation binds the stored write UUID, owner and
 verified payload digest. Saving identical bytes with the current generation
 retains it.
 
-For a legacy SQLite store, the first accepted save or approved restore selects a
-native snapshot. A save of identical bytes keeps the editing generation during
-the upgrade. Opening or observing a store leaves its format alone.
+For a legacy SQLite store, the first accepted save, approved restore, or
+checkpoint write selects a native snapshot. Saving identical bytes or converting
+for a checkpoint keeps the editing generation. Opening or observing a store
+leaves its format alone.
 See [storage upgrade](docs/RECOVERY.md#storage-upgrade) for file retention
 and older-writer behavior.
 

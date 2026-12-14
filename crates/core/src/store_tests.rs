@@ -62,8 +62,15 @@ fn open_legacy_store(
     fs::create_dir(&generations).unwrap();
     let id = Uuid::new_v4().to_string();
     let path = generations.join(layout.snapshot_filename(&id));
-    drop(filesystem::private_new_file(&path).unwrap());
-    let generation = database::initialize(&path, &store.configuration, payload).unwrap();
+    let nonce = Uuid::new_v4().to_string();
+    crate::legacy_fixture::create(&path, owner, &nonce, payload)
+        .close()
+        .unwrap();
+    let generation = crate::snapshot::editing_generation(
+        owner,
+        &nonce,
+        &crate::legacy_fixture::checksum(payload),
+    );
     fs::write(store.root().join(layout.active_generation()), id).unwrap();
     (store, Snapshot::initialized(generation, payload))
 }
@@ -300,20 +307,16 @@ fn reconstruction_rechecks_the_previous_checkpoint_after_staging_the_new_one() {
             (store, first)
         };
         let generation = first.generation.as_deref().unwrap();
-        let preparation = store.prepare_backup(generation).unwrap();
-        store.create_backup(generation, &preparation.token).unwrap();
         let previous_layout = store.layout().unwrap();
         let marker = store.root().join(previous_layout.active_backup());
-        if legacy {
-            fs::rename(
-                backup_path(&store).unwrap(),
-                store.root().join("Backups/snapshot.sqlite"),
-            )
-            .unwrap();
-            fs::remove_file(&marker).unwrap();
-        }
+        let previous = if legacy {
+            crate::tests::install_legacy_checkpoint(store.root(), false)
+        } else {
+            let preparation = store.prepare_backup(generation).unwrap();
+            store.create_backup(generation, &preparation.token).unwrap();
+            backup_path(&store).unwrap()
+        };
         let selection = fs::read(&marker).ok();
-        let previous = backup_path(&store).unwrap();
         let old_bytes = fs::read(&previous).unwrap();
         let sidecar = filesystem::family_member(&previous, "-journal");
         let current = store
@@ -1156,12 +1159,7 @@ fn backup_preparation_rejects_staged_legacy_presence_aba() {
             "staged.rotation.tests",
             b"reviewed primary",
         );
-        let generation = original.generation.as_deref().unwrap();
-        let preparation = store.prepare_backup(generation).unwrap();
-        store.create_backup(generation, &preparation.token).unwrap();
-        let path = store.root().join("Backups/snapshot.sqlite");
-        fs::rename(backup_path(&store).unwrap(), &path).unwrap();
-        fs::remove_file(store.root().join(Layout::Legacy.active_backup())).unwrap();
+        let path = crate::tests::install_legacy_checkpoint(store.root(), false);
         let raw = fs::read(&path).unwrap();
         if !initially_present {
             fs::remove_file(&path).unwrap();

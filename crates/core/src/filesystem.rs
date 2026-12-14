@@ -84,21 +84,32 @@ pub(crate) fn backup_layout(
         return Ok(Layout::Legacy);
     }
     for layout in [Layout::Native, Layout::Legacy] {
-        if exists(&root.join(layout.active_backup()))? {
+        if has_backup_evidence(root, layout, reservation)? {
             return Ok(layout);
-        }
-        let directory = root.join(layout.backups());
-        if exists(&directory)? {
-            existing_directory(&directory)?;
-            for entry in fs::read_dir(directory)? {
-                let entry = entry?;
-                if layout != Layout::Native || Some(entry.file_name().as_os_str()) != reservation {
-                    return Ok(layout);
-                }
-            }
         }
     }
     Ok(Layout::Native)
+}
+
+pub(crate) fn has_backup_evidence(
+    root: &Path,
+    layout: Layout,
+    reservation: Option<&OsStr>,
+) -> Result<bool, Failure> {
+    if exists(&root.join(layout.active_backup()))? {
+        return Ok(true);
+    }
+    let directory = root.join(layout.backups());
+    if exists(&directory)? {
+        existing_directory(&directory)?;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if layout != Layout::Native || Some(entry.file_name().as_os_str()) != reservation {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn private_new_file(path: &Path) -> std::io::Result<File> {
@@ -510,15 +521,6 @@ pub(crate) fn sync_directory(path: &Path) -> Result<(), Failure> {
     File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = path;
-    Ok(())
-}
-pub(crate) fn sync_file(path: &Path) -> Result<(), Failure> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    // Windows FlushFileBuffers requires GENERIC_WRITE access.
-    #[cfg(windows)]
-    options.write(true);
-    options.open(path)?.sync_all()?;
     Ok(())
 }
 /// Modification dates are metadata, not an integrity condition. Preserve signed

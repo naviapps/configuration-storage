@@ -135,6 +135,50 @@ fn new_writes_and_checkpoints_select_native_snapshots() {
 }
 
 #[test]
+fn first_checkpoint_upgrades_to_native_without_writing_legacy_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let primary = legacy_root(root);
+    legacy_database(&primary, b"working configuration")
+        .close()
+        .unwrap();
+    let backup = root.join("Backups").join("snapshot.sqlite");
+    fs::create_dir(backup.parent().unwrap()).unwrap();
+    legacy_database(&backup, b"earlier configuration")
+        .close()
+        .unwrap();
+    let primary_family = family_bytes(&primary);
+    let backup_family = family_bytes(&backup);
+
+    let store = ConfigurationStore::open_existing(configuration(root)).unwrap();
+    let original = store.load().unwrap();
+    let old_backup = store.read_backup().unwrap();
+    let generation = original.generation.as_deref().unwrap();
+    let review = store.prepare_backup(generation).unwrap();
+    assert_eq!(review.backup.unwrap(), old_backup);
+    assert_upgrade_has_not_started(root);
+
+    let checkpoint = store.create_backup(generation, &review.token).unwrap();
+    assert_eq!(checkpoint.snapshot, original);
+    assert_eq!(store.load().unwrap(), original);
+    assert_eq!(store.read_backup().unwrap(), checkpoint);
+    assert_ne!(checkpoint.token, old_backup.token);
+    assert_eq!(
+        fs::read_to_string(root.join("store-owner")).unwrap(),
+        format!("v2:{OWNER}")
+    );
+    selected_native(root, "active-generation-v2", "GenerationsV2");
+    selected_native(root, "active-backup-v2", "BackupsV2");
+    assert!(!root.join("active-backup").exists());
+    assert_family_unchanged(&primary, &primary_family);
+    assert_family_unchanged(&backup, &backup_family);
+
+    let saved = store.save(Some(generation), b"first edit").unwrap();
+    assert_ne!(saved.generation, original.generation);
+    assert_eq!(store.read_backup().unwrap().snapshot, original);
+}
+
+#[test]
 fn wal_upgrade_keeps_the_sqlite_family_and_legacy_backup_intact() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

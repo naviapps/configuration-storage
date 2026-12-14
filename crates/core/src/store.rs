@@ -737,7 +737,10 @@ impl ConfigurationStore {
         #[cfg(test)]
         tests::phase(tests::Phase::RotationCaptured);
         let replace = match captured.snapshot {
-            Some((true, modified_at)) if revision.primary_layout == revision.backup_layout => {
+            Some((true, modified_at))
+                if revision.primary_layout == Layout::Native
+                    && revision.backup_layout == Layout::Native =>
+            {
                 #[cfg(test)]
                 tests::phase(tests::Phase::BeforeRotationPublication);
                 self.require_backup_revision(&revision, None)?;
@@ -772,31 +775,18 @@ impl ConfigurationStore {
         replace: Option<&Path>,
         revision: &BackupRevision,
     ) -> Result<BackupSnapshot, Failure> {
-        let layout = revision.primary_layout;
+        let migrated;
+        let revision = if revision.primary_layout == Layout::Legacy {
+            migrated = self.upgrade_before_checkpoint(&current, revision)?;
+            &migrated
+        } else {
+            revision
+        };
+        let layout = Layout::Native;
         let directory = self.root().join(layout.backups());
         filesystem::directory(&directory)?;
-        let temporary = match layout {
-            Layout::Native => {
-                native_snapshot::stage_checkpoint(self.root(), &self.configuration, &current)?
-            }
-            Layout::Legacy => {
-                let temporary = tempfile::Builder::new()
-                    .prefix(".backup-")
-                    .make_in(self.root(), filesystem::private_new_file)?
-                    .into_temp_path();
-                database::initialize_checkpoint(&temporary, &self.configuration, &current)?;
-                let matches = database::with_snapshot(
-                    &temporary,
-                    &self.configuration,
-                    SnapshotRead::CheckpointOf(&current),
-                    |_, matches| Ok(matches),
-                )?;
-                if !matches {
-                    return Err(Failure::new(ErrorCode::Conflict));
-                }
-                temporary
-            }
-        };
+        let temporary =
+            native_snapshot::stage_checkpoint(self.root(), &self.configuration, &current)?;
         if let Some(destination) = replace {
             // Ordinary checkpoint rotation replaces only a verified healthy
             // selection. Reconstruction always takes the fresh-file path below.
@@ -822,6 +812,40 @@ impl ConfigurationStore {
             },
             |_, _| self.acknowledge_checkpoint(current),
         )
+    }
+
+    fn upgrade_before_checkpoint(
+        &self,
+        current: &VerifiedSnapshot,
+        revision: &BackupRevision,
+    ) -> Result<BackupRevision, Failure> {
+        let changed = ErrorCode::BackupChanged;
+        let validate = || {
+            self.require_backup_revision(revision, None)?;
+            if filesystem::has_backup_evidence(self.root(), Layout::Native, None)? {
+                return Err(Failure::new(changed));
+            }
+            Ok(())
+        };
+        validate()?;
+        let backup_layout = filesystem::backup_layout(self.root(), None, Layout::Native)?;
+        let backup = filesystem::backup_fingerprint_at(self.root(), None, backup_layout)?;
+        // A failed checkpoint can be retried after this cutover. The active
+        // payload and editing generation stay the same, as does the old backup.
+        self.publish_generation(
+            Layout::Legacy,
+            &current.payload,
+            Some(current),
+            SelectorPublication::Create,
+            changed,
+            |_| validate(),
+        )?;
+        let migrated = self.backup_revision()?;
+        if migrated.backup_layout != backup_layout || migrated.backup != backup {
+            return Err(Failure::new(changed));
+        }
+        self.backup_source(&current.generation)?;
+        Ok(migrated)
     }
 
     fn fresh_snapshot_matches(path: &Path, digest: [u8; 32]) -> Result<bool, Failure> {

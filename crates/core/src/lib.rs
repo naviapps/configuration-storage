@@ -193,4 +193,7 @@ pub struct SnapshotSummaryPage<T> {
 }
 
 #[cfg(test)]
+#[path = "../tests/fixtures/legacy.rs"]
+mod legacy_fixture;
+#[cfg(test)]
 mod tests;
