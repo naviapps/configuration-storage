@@ -9,11 +9,6 @@ uses bundled SQLite. The C interface is synchronous and uses native ABI 15.
   snapshots and portable copies.
 - [Development](docs/development.md) covers builds and acceptance.
 
-Clients using the SwiftPM Git dependency or the .NET library can keep using
-published revision `8f4b275196f2de390c000b8505320cc710726bd9`. See its
-[SwiftPM guide](https://github.com/naviapps/configuration-storage/blob/8f4b275196f2de390c000b8505320cc710726bd9/README.md#install-with-swift-package-manager)
-and [.NET guide](https://github.com/naviapps/configuration-storage/blob/8f4b275196f2de390c000b8505320cc710726bd9/bindings/dotnet/README.md#install).
-
 ## Install from Rust or C
 
 A Rust package can depend on the public storage crate at a reviewed Git
