@@ -111,6 +111,9 @@ pub(crate) fn has_backup_evidence(
         existing_directory(&directory)?;
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
+            if layout == Layout::Legacy && is_desktop_metadata(&entry, &entry.file_name())? {
+                continue;
+            }
             if layout != Layout::Native || Some(entry.file_name().as_os_str()) != reservation {
                 return Ok(true);
             }
@@ -339,6 +342,10 @@ fn legacy_backup_layout_member(entry: &fs::DirEntry, name: &OsStr) -> Result<boo
     {
         return Ok(true);
     }
+    is_desktop_metadata(entry, name)
+}
+
+fn is_desktop_metadata(entry: &fs::DirEntry, name: &OsStr) -> Result<bool, Failure> {
     // Finder and Explorer can add metadata without changing which checkpoint
     // the legacy directory selects. Leave these ordinary files untouched.
     let desktop_metadata = name.to_str().is_some_and(|name| {

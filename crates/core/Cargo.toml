@@ -10,6 +10,10 @@ rust-version.workspace = true
 [features]
 legacy-sqlite = ["dep:rusqlite"]
 
+[[bin]]
+name = "configuration-storage-migrate"
+required-features = ["legacy-sqlite"]
+
 [dependencies]
 rusqlite = { workspace = true, optional = true }
 serde.workspace = true

@@ -16,6 +16,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(feature = "legacy-sqlite")]
+mod legacy_migration;
+
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;

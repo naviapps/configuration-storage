@@ -376,3 +376,197 @@ fn restoring_a_legacy_backup_recovers_a_hot_journal_on_a_copy() {
         LEGACY_BACKUP_ID.as_bytes()
     );
 }
+
+#[cfg(feature = "legacy-sqlite")]
+#[test]
+fn explicit_upgrade_keeps_distinct_wal_and_hot_rollback_snapshots() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let primary = legacy_root(root);
+    let incoming = tempfile::tempdir().unwrap();
+    let wal_source = incoming.path().join("wal.sqlite");
+    let database = legacy_database(&wal_source, b"checkpointed primary");
+    database
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    let current = b"current primary in WAL";
+    write_legacy_row(&database, current);
+    let primary_family = family_bytes(&wal_source);
+    assert!(primary_family[2].as_ref().unwrap().len() > 32);
+    write_family(&primary, &primary_family);
+    database.close().unwrap();
+
+    let backup = root
+        .join("Backups")
+        .join(format!("{LEGACY_BACKUP_ID}.sqlite"));
+    fs::create_dir(backup.parent().unwrap()).unwrap();
+    fs::write(root.join("active-backup"), LEGACY_BACKUP_ID).unwrap();
+    let rollback_source = incoming.path().join("rollback.sqlite");
+    let original_checkpoint = vec![0x9a; 16 * 1024];
+    let database = legacy_database(&rollback_source, &original_checkpoint);
+    let before = fs::read(&rollback_source).unwrap();
+    database
+        .execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")
+        .unwrap();
+    write_legacy_row(&database, &vec![0xab; original_checkpoint.len()]);
+    database.cache_flush().unwrap();
+    let backup_family = family_bytes(&rollback_source);
+    assert_ne!(backup_family[0].as_deref().unwrap(), before);
+    assert!(backup_family[1].as_ref().unwrap().len() > 16);
+    write_family(&backup, &backup_family);
+    database.execute_batch("ROLLBACK").unwrap();
+    database.close().unwrap();
+
+    let store = ConfigurationStore::open_existing(configuration(root)).unwrap();
+    let loaded = store.load().unwrap();
+    let retained = store
+        .read_snapshot_candidate(&format!("backup:{LEGACY_BACKUP_ID}"))
+        .unwrap()
+        .snapshot;
+    assert_eq!(loaded.payload.as_deref(), Some(current.as_slice()));
+    assert_eq!(
+        retained.payload.as_deref(),
+        Some(original_checkpoint.as_slice())
+    );
+
+    let competing = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("store.lock"))
+        .unwrap();
+    competing.lock().unwrap();
+    assert_eq!(store.migrate_legacy().unwrap_err().code, ErrorCode::Busy);
+    drop(competing);
+    assert_upgrade_has_not_started(root);
+
+    store.migrate_legacy().unwrap();
+    assert_eq!(store.load().unwrap(), loaded);
+    assert_eq!(store.read_backup().unwrap().snapshot, retained);
+    let native_primary = selected_native(root, "active-generation-v2", "GenerationsV2");
+    let native_backup = selected_native(root, "active-backup-v2", "BackupsV2");
+    store.migrate_legacy().unwrap();
+    assert_eq!(
+        selected_native(root, "active-generation-v2", "GenerationsV2"),
+        native_primary
+    );
+    assert_eq!(
+        selected_native(root, "active-backup-v2", "BackupsV2"),
+        native_backup
+    );
+    assert_family_unchanged(&primary, &primary_family);
+    assert_family_unchanged(&backup, &backup_family);
+    assert_eq!(
+        fs::read_to_string(root.join("active-generation")).unwrap(),
+        LEGACY_ID
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("active-backup")).unwrap(),
+        LEGACY_BACKUP_ID
+    );
+}
+
+#[cfg(feature = "legacy-sqlite")]
+#[test]
+fn explicit_upgrade_refuses_a_damaged_or_foreign_legacy_checkpoint() {
+    for foreign in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let primary = legacy_root(root);
+        legacy_database(&primary, b"verified primary")
+            .close()
+            .unwrap();
+        let backup = root.join("Backups").join("snapshot.sqlite");
+        fs::create_dir(backup.parent().unwrap()).unwrap();
+        if foreign {
+            legacy::create(
+                &backup,
+                "foreign.app",
+                &Uuid::new_v4().to_string(),
+                b"foreign",
+            )
+            .close()
+            .unwrap();
+        } else {
+            fs::write(&backup, b"broken SQLite bytes").unwrap();
+        }
+        let backup_bytes = fs::read(&backup).unwrap();
+        let store = ConfigurationStore::open_existing(configuration(root)).unwrap();
+        assert_eq!(
+            store.migrate_legacy().unwrap_err().code,
+            if foreign {
+                ErrorCode::OwnerMismatch
+            } else {
+                ErrorCode::InvalidStoredData
+            }
+        );
+        assert_upgrade_has_not_started(root);
+        assert_eq!(fs::read(backup).unwrap(), backup_bytes);
+    }
+}
+
+#[cfg(feature = "legacy-sqlite")]
+#[test]
+fn explicit_upgrade_handles_empty_legacy_roots_and_metadata_only_backups() {
+    let blank_directory = tempfile::tempdir().unwrap();
+    let blank_root = blank_directory.path();
+    fs::write(blank_root.join("store-owner"), OWNER).unwrap();
+    fs::write(blank_root.join("store.lock"), []).unwrap();
+    let blank = ConfigurationStore::open_existing(configuration(blank_root)).unwrap();
+    blank.migrate_legacy().unwrap();
+    assert_eq!(blank.load().unwrap().payload, None);
+    blank.save(None, b"first explicit settings").unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let primary = legacy_root(root);
+    legacy_database(&primary, b"verified primary")
+        .close()
+        .unwrap();
+    let metadata_directory = root.join("Backups");
+    fs::create_dir(&metadata_directory).unwrap();
+    let metadata = metadata_directory.join("Desktop.ini");
+    fs::write(&metadata, b"file manager metadata").unwrap();
+    let store = ConfigurationStore::open_existing(configuration(root)).unwrap();
+    store.migrate_legacy().unwrap();
+    assert!(!root.join("active-backup-v2").exists());
+    let generation = store.load().unwrap().generation.unwrap();
+    let preparation = store.prepare_backup(&generation).unwrap();
+    assert!(preparation.backup.is_none());
+    store
+        .create_backup(&generation, &preparation.token)
+        .unwrap();
+    assert_eq!(fs::read(metadata).unwrap(), b"file manager metadata");
+}
+
+#[cfg(feature = "legacy-sqlite")]
+#[test]
+fn explicit_upgrade_converts_the_legacy_checkpoint_without_replacing_a_damaged_native_primary() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let store = ConfigurationStore::open(configuration(root)).unwrap();
+    store.save(None, b"initial native primary").unwrap();
+    let primary = selected_native(root, "active-generation-v2", "GenerationsV2");
+    fs::write(&primary, b"damaged primary").unwrap();
+    let backup = root.join("Backups/snapshot.sqlite");
+    fs::create_dir(backup.parent().unwrap()).unwrap();
+    legacy_database(&backup, b"verified checkpoint")
+        .close()
+        .unwrap();
+    let original_backup = store.read_backup().unwrap().snapshot;
+    let backup_family = family_bytes(&backup);
+
+    store.migrate_legacy().unwrap();
+    assert_eq!(fs::read(&primary).unwrap(), b"damaged primary");
+    assert_eq!(
+        selected_native(root, "active-generation-v2", "GenerationsV2"),
+        primary
+    );
+    let checkpoint = store.read_backup().unwrap();
+    assert_eq!(checkpoint.snapshot, original_backup);
+    assert_eq!(
+        store.restore_backup(&checkpoint.token).unwrap().payload,
+        original_backup.payload
+    );
+    assert_eq!(fs::read(primary).unwrap(), b"damaged primary");
+    assert_family_unchanged(&backup, &backup_family);
+}

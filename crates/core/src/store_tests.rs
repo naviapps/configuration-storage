@@ -179,6 +179,110 @@ fn migration_reads_committed_wal_from_a_private_copy_and_fences_legacy_writes() 
 
 #[cfg(feature = "legacy-sqlite")]
 #[test]
+fn legacy_migration_retries_at_both_publication_boundaries() {
+    for interrupted in [
+        Phase::BeforeNativeOwnerPublication,
+        Phase::FreshBackupStaged,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, original) =
+            open_legacy_store(directory.path(), "migration-retry.tests", b"current");
+        let primary_path = store.selected(Layout::Legacy).unwrap().unwrap();
+        let old_backup = store.root().join("Backups/snapshot.sqlite");
+        fs::create_dir(old_backup.parent().unwrap()).unwrap();
+        crate::legacy_fixture::create(
+            &old_backup,
+            &store.configuration.owner,
+            &Uuid::new_v4().to_string(),
+            b"older checkpoint",
+        )
+        .close()
+        .unwrap();
+        let checkpoint = store.read_backup().unwrap().snapshot;
+        let prior_primary = fs::read(&primary_path).unwrap();
+        let prior_backup = fs::read(&old_backup).unwrap();
+
+        PHASE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |phase| {
+                if phase == interrupted {
+                    panic!("interruption at {phase:?}");
+                }
+            }));
+        });
+        let hook = ClearPhaseHook;
+        assert!(std::panic::catch_unwind(|| store.migrate_legacy()).is_err());
+        drop(hook);
+        assert_eq!(store.load().unwrap(), original);
+        assert!(!store.root().join(Layout::Native.active_backup()).exists());
+        assert_eq!(fs::read(&primary_path).unwrap(), prior_primary);
+        assert_eq!(fs::read(&old_backup).unwrap(), prior_backup);
+        let staged = store.root().join(Layout::Native.backups());
+        let staged = fs::read_dir(&staged).ok().map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>()
+        });
+        if interrupted == Phase::BeforeNativeOwnerPublication {
+            assert_eq!(store.layout().unwrap(), Layout::Legacy);
+            assert!(staged.is_none());
+        } else {
+            assert_eq!(store.layout().unwrap(), Layout::Native);
+            assert_eq!(staged.as_ref().unwrap().len(), 1);
+        }
+
+        let reopened = ConfigurationStore::open_existing(store.configuration.clone()).unwrap();
+        reopened.migrate_legacy().unwrap();
+        assert_eq!(reopened.load().unwrap(), original);
+        assert_eq!(reopened.read_backup().unwrap().snapshot, checkpoint);
+        if let Some(staged) = staged {
+            assert_eq!(backup_path(&reopened).unwrap(), staged[0]);
+        }
+        assert_eq!(fs::read(primary_path).unwrap(), prior_primary);
+        assert_eq!(fs::read(old_backup).unwrap(), prior_backup);
+    }
+}
+
+#[cfg(feature = "legacy-sqlite")]
+#[test]
+fn legacy_migration_checks_the_same_checkpoint_before_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, original) = open_legacy_store(directory.path(), "migration-race.tests", b"current");
+    let destination = store.root().join("Backups/snapshot.sqlite");
+    fs::create_dir(destination.parent().unwrap()).unwrap();
+    crate::legacy_fixture::create(
+        &destination,
+        &store.configuration.owner,
+        &Uuid::new_v4().to_string(),
+        b"old checkpoint",
+    )
+    .close()
+    .unwrap();
+    let external = destination.clone();
+    PHASE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |phase| {
+            if phase == Phase::FreshBackupStaged {
+                let writer = rusqlite::Connection::open(&external).unwrap();
+                write_legacy_row(&writer, b"concurrently changed checkpoint");
+            }
+        }));
+    });
+    let hook = ClearPhaseHook;
+    assert_eq!(
+        store.migrate_legacy().unwrap_err().code,
+        ErrorCode::BackupChanged
+    );
+    drop(hook);
+    assert!(!store.root().join(Layout::Native.active_backup()).exists());
+    assert_eq!(store.load().unwrap(), original);
+    let retained = store.read_snapshot_candidate("backup:snapshot").unwrap();
+    assert_eq!(
+        retained.snapshot.payload.as_deref(),
+        Some(b"concurrently changed checkpoint".as_slice())
+    );
+}
+
+#[cfg(feature = "legacy-sqlite")]
+#[test]
 fn interrupted_migration_retries_from_the_authoritative_legacy_revision() {
     let directory = tempfile::tempdir().unwrap();
     let owner = "interrupted.upgrade.tests";

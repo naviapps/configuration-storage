@@ -163,6 +163,39 @@ native primary while preserving the old checkpoint. Native stores list both
 formats as unverified candidate references. Reading a legacy candidate
 requires `legacy-sqlite`.
 
+Install the separate migration utility at the same reviewed SDK revision used
+by the host, replacing `<FULL_PUBLISHED_COMMIT_SHA>` with that commit.
+
+```sh
+cargo install --locked --git https://github.com/naviapps/configuration-storage.git \
+  --rev '<FULL_PUBLISHED_COMMIT_SHA>' --features legacy-sqlite \
+  --bin configuration-storage-migrate
+```
+
+Close older writers first. Supply the absolute managed store directory and
+the same owner and byte limit as the host.
+
+```sh
+configuration-storage-migrate upgrade /absolute/store com.example.app 16777216
+configuration-storage-migrate list /absolute/store com.example.app 16777216
+configuration-storage-migrate export /absolute/store com.example.app 16777216 \
+  '<CANDIDATE_ID>' /absolute/backup/configuration.copy
+```
+
+`upgrade` verifies the selected legacy data before publication. It preserves
+the bytes and editing identity of the primary and distinct checkpoint, leaves
+the old SQLite families in place, and keeps an already selected native checkpoint.
+An already native primary keeps its selection while its legacy checkpoint is
+converted independently. When both records need conversion, the primary
+commits first. If interrupted, rerun the command to finish selecting the checkpoint.
+
+An unreadable or ambiguous legacy selection requires explicit recovery. The
+`list` command shows independently inspectable candidate IDs and its optional
+next cursor. Pass the cursor as the final argument to request the next page.
+`export` reads the exact chosen candidate and writes a new portable recovery copy
+outside the store. Existing files are kept. A host with a product-specific
+recovery envelope must validate the selected payload and encode its own copy.
+
 ## Raw recovery limits
 
 Raw snapshot families and selector fingerprints are limited to 256 MiB per check.

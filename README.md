@@ -21,8 +21,9 @@ configuration-storage = { git = "https://github.com/naviapps/configuration-stora
 
 The default build reads and writes Rust snapshots without SQLite. Enable the
 `legacy-sqlite` Cargo feature in a migration or recovery tool to read old SQLite
-stores and checkpoints. That feature builds bundled SQLite and needs a target
-C toolchain.
+stores and checkpoints. To convert an existing store using the standalone
+utility, follow [storage upgrade](docs/RECOVERY.md#storage-upgrade). Building the
+utility requires a target C toolchain for bundled SQLite.
 
 ## Responsibility
 
