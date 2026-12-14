@@ -1,6 +1,5 @@
 //! Portable, integrity-checked copies of opaque host bytes, independent of a store root.
 use crate::{ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES, digest_hex, filesystem};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
@@ -13,10 +12,8 @@ const PREFIX_BYTES: usize = 20;
 const HEADER_BYTES: usize = PREFIX_BYTES + 32;
 
 /// Verified bytes and file information. The digest checks integrity, not authenticity.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RecoveryCopy {
-    #[serde(with = "crate::bytes")]
     pub payload: Vec<u8>,
     pub digest: String,
     pub modified_at: f64,

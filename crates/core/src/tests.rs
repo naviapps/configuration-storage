@@ -310,8 +310,7 @@ fn roundtrip_opaque_bytes_and_empty_payload_are_distinct_from_uninitialized() {
     let empty = store.save(first.generation.as_deref(), b"").unwrap();
     assert_eq!(empty.payload, Some(vec![]));
     assert!(empty.generation.is_some());
-    let wire = serde_json::to_vec(&empty).unwrap();
-    assert_eq!(serde_json::from_slice::<Snapshot>(&wire).unwrap(), empty);
+    assert_eq!(reopened.load().unwrap(), empty);
 }
 #[test]
 fn stale_writes_do_not_become_authorized_by_observation() {
@@ -1220,10 +1219,6 @@ fn foreign_owners_and_newer_schema_are_not_modified() {
     let before = fs::read(&original).unwrap();
     let error = failure(store.load());
     assert_eq!(error.code, ErrorCode::UnsupportedFormatVersion);
-    assert_eq!(
-        serde_json::to_string(&error).unwrap(),
-        r#"{"code":"unsupportedFormatVersion"}"#
-    );
     assert_eq!(fs::read(original).unwrap(), before);
 }
 #[test]

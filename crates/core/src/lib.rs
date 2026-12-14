@@ -8,9 +8,8 @@ pub use recovery::{
 };
 mod store;
 
-use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, path::PathBuf};
+use std::path::PathBuf;
 pub use store::{CheckpointAction, ConfigurationStore};
 
 pub const MAXIMUM_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -33,19 +32,14 @@ fn digest_hex(digest: [u8; 32]) -> String {
     formatted
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct Configuration {
     pub directory: PathBuf,
     pub owner: String,
-    #[serde(default = "default_limit")]
     pub maximum_payload_bytes: usize,
 }
-fn default_limit() -> usize {
-    16 * 1024 * 1024
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorCode {
     InvalidConfiguration,
@@ -68,11 +62,9 @@ pub enum ErrorCode {
     RawRecoveryLimitExceeded,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub code: ErrorCode,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_directory: Option<PathBuf>,
 }
 impl Failure {
@@ -118,15 +110,12 @@ impl From<rusqlite::Error> for Failure {
 }
 
 /// None is an uninitialized store. Some(empty bytes) is an initialized opaque payload.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub generation: Option<String>,
-    #[serde(with = "optional_bytes")]
     pub payload: Option<Vec<u8>>,
 }
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BackupSnapshot {
     pub snapshot: Snapshot,
     pub token: String,
@@ -135,15 +124,14 @@ pub struct BackupSnapshot {
 
 /// A captured checkpoint (or its absence) and the revision required for rotation.
 /// Hosts validate the returned opaque payload before using this preparation's token.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BackupPreparation {
     pub backup: Option<BackupSnapshot>,
     pub token: String,
 }
 
 /// The managed location of a candidate, independent of its payload and editing generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SnapshotCandidateSource {
     Generation,
@@ -151,24 +139,21 @@ pub enum SnapshotCandidateSource {
 }
 
 /// Unverified file reference. Selection is scoped to the candidate source.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotCandidateReference {
     pub id: String,
     pub source: SnapshotCandidateSource,
     pub is_selected: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotCandidatePage {
     pub candidates: Vec<SnapshotCandidateReference>,
     pub next_cursor: Option<String>,
 }
 
 /// Verified immutable bytes from one managed file, before host semantic validation.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotCandidate {
     pub id: String,
     pub source: SnapshotCandidateSource,
@@ -204,52 +189,5 @@ pub struct SnapshotSummaryPage<T> {
     pub next_cursor: Option<String>,
 }
 
-struct Base64Bytes<'a>(&'a [u8]);
-
-impl Serialize for Base64Bytes<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&Base64Display::new(self.0, &STANDARD))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct EncodedBytes<'a>(#[serde(borrow)] Cow<'a, str>);
-
-impl EncodedBytes<'_> {
-    fn decode<E: serde::de::Error>(self) -> Result<Vec<u8>, E> {
-        STANDARD.decode(self.0.as_bytes()).map_err(E::custom)
-    }
-}
-
-mod optional_bytes {
-    use super::*;
-    pub fn serialize<S: serde::Serializer>(
-        value: &Option<Vec<u8>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        value.as_deref().map(Base64Bytes).serialize(serializer)
-    }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Vec<u8>>, D::Error> {
-        Option::<EncodedBytes<'_>>::deserialize(deserializer)?
-            .map(EncodedBytes::decode)
-            .transpose()
-    }
-}
-
 #[cfg(test)]
 mod tests;
-
-mod bytes {
-    use super::*;
-    pub fn serialize<S: serde::Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        Base64Bytes(value).serialize(serializer)
-    }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<u8>, D::Error> {
-        EncodedBytes::deserialize(deserializer)?.decode()
-    }
-}
