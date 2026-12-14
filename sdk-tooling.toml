@@ -22,7 +22,8 @@ c_fixtures = ["crates/ffi/tests/c/abi.c", "fixtures/consumers/c/main.c"]
 
 [distribution.macos]
 commands = [
-  ["sdk-tooling", "distribution", "prepare-rust"],
+  ["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"],
+  ["cargo", "fetch", "--locked"],
   ["sdk-tooling", "xcframework", "--ensure"],
   ["mise", "run", "check-source"],
   ["sdk-tooling", "quality", "check"],
@@ -32,6 +33,6 @@ commands = [
 
 [distribution.windows]
 commands = [
-  ["sdk-tooling", "distribution", "prepare-rust"],
+  ["rustup", "install", "--no-self-update"],
   ["sdk-tooling", "windows", "accept"],
 ]
