@@ -17,6 +17,7 @@ pub(super) enum Phase {
     FreshBackupStaged,
     FreshGenerationStaged,
     BeforeInitialSelectorPublication,
+    BeforeNativeOwnerPublication,
     ReadBackupCaptured,
 }
 
@@ -49,14 +50,177 @@ fn open_store(directory: impl Into<PathBuf>, owner: &str) -> ConfigurationStore 
     .unwrap()
 }
 
+fn open_legacy_store(
+    directory: &Path,
+    owner: &str,
+    payload: &[u8],
+) -> (ConfigurationStore, Snapshot) {
+    let layout = Layout::Legacy;
+    fs::write(directory.join(OWNER_MARKER), owner).unwrap();
+    let store = open_store(directory, owner);
+    let generations = store.root().join(layout.generations());
+    fs::create_dir(&generations).unwrap();
+    let id = Uuid::new_v4().to_string();
+    let path = generations.join(layout.snapshot_filename(&id));
+    drop(filesystem::private_new_file(&path).unwrap());
+    let generation = database::initialize(&path, &store.configuration, payload).unwrap();
+    fs::write(store.root().join(layout.active_generation()), id).unwrap();
+    (store, Snapshot::initialized(generation, payload))
+}
+
+fn backup_path(store: &ConfigurationStore) -> Result<PathBuf, Failure> {
+    store.backup_path_at(store.root(), store.backup_revision()?.backup_layout)
+}
+
+fn write_legacy_row(writer: &rusqlite::Connection, payload: &[u8]) {
+    let nonce = Uuid::new_v4().to_string();
+    let checksum = crate::snapshot::payload_digest(payload);
+    writer
+        .execute(
+            "UPDATE store_state SET generation=?1, payload=?2, digest=?3 WHERE id=1",
+            rusqlite::params![nonce, payload, checksum],
+        )
+        .unwrap();
+}
+
+#[test]
+fn legacy_read_and_rejected_save_leave_the_owner_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = "existing.tests";
+    let (store, original) = open_legacy_store(directory.path(), owner, b"unchanged bytes");
+    let old_path = store.selected(Layout::Legacy).unwrap().unwrap();
+    let old_bytes = fs::read(&old_path).unwrap();
+    let marker = store.root().join(OWNER_MARKER);
+
+    assert_eq!(store.load().unwrap(), original);
+    let refused =
+        store.save_generation_checked(original.generation.as_deref(), b"new bytes", || {
+            Err(Failure::new(ErrorCode::Conflict))
+        });
+    assert_eq!(refused.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(fs::read(&marker).unwrap(), owner.as_bytes());
+    assert!(
+        !store
+            .root()
+            .join(Layout::Native.active_generation())
+            .exists()
+    );
+
+    assert_eq!(
+        store
+            .save(original.generation.as_deref(), b"unchanged bytes")
+            .unwrap(),
+        original
+    );
+    assert_eq!(fs::read(&marker).unwrap(), store.native_owner().as_bytes());
+    let reopened = ConfigurationStore::open_existing(store.configuration.clone()).unwrap();
+    assert_eq!(reopened.load().unwrap(), original);
+    assert_eq!(fs::read(old_path).unwrap(), old_bytes);
+}
+
+#[test]
+fn migration_reads_committed_wal_from_a_private_copy_and_fences_legacy_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, original) =
+        open_legacy_store(directory.path(), "wal.migration.tests", b"main file");
+    let old_path = store.selected(Layout::Legacy).unwrap().unwrap();
+    let writer = rusqlite::Connection::open(&old_path).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    let latest = b"committed in WAL";
+    write_legacy_row(&writer, latest);
+    let wal = filesystem::family_member(&old_path, "-wal");
+    assert!(wal.metadata().unwrap().len() > 32);
+    let raw_family = filesystem::family_fingerprint(&old_path).unwrap();
+    let old_selector = store.root().join(Layout::Legacy.active_generation());
+    let old_selection = fs::read(&old_selector).unwrap();
+    let observed = store.load().unwrap();
+    assert_eq!(observed.payload.as_deref(), Some(latest.as_slice()));
+    assert_ne!(observed.generation, original.generation);
+
+    let migrated = store
+        .save(observed.generation.as_deref(), b"next app save")
+        .unwrap();
+    assert_eq!(store.layout().unwrap(), Layout::Native);
+    assert_eq!(fs::read(&old_selector).unwrap(), old_selection);
+    assert_eq!(
+        filesystem::family_fingerprint(&old_path).unwrap(),
+        raw_family
+    );
+    let reopened = ConfigurationStore::open_existing(store.configuration.clone()).unwrap();
+    assert_eq!(reopened.load().unwrap(), migrated);
+
+    // An older process whose write lease check preceded the cutover can still
+    // write the obsolete SQLite path, but cannot affect native selection.
+    write_legacy_row(&writer, b"old write");
+    assert_eq!(reopened.load().unwrap(), migrated);
+    fs::remove_file(store.root().join(Layout::Native.active_generation())).unwrap();
+    assert_eq!(
+        reopened.load().unwrap_err().code,
+        ErrorCode::InvalidStoredData
+    );
+    assert_eq!(
+        reopened.save(None, b"must not seed").unwrap_err().code,
+        ErrorCode::InvalidStoredData
+    );
+}
+
+#[test]
+fn interrupted_migration_retries_from_the_authoritative_legacy_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = "interrupted.upgrade.tests";
+    let (store, original) = open_legacy_store(directory.path(), owner, b"original active record");
+    let old_path = store.selected(Layout::Legacy).unwrap().unwrap();
+    let changed_bytes = b"legacy writer completed before upgrade";
+    let owner_marker = store.root().join(OWNER_MARKER);
+    let staged_marker = store.root().join(Layout::Native.active_generation());
+    let hook_marker = staged_marker.clone();
+    PHASE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |phase| {
+            if phase == Phase::BeforeNativeOwnerPublication {
+                assert_eq!(fs::read(&owner_marker).unwrap(), owner.as_bytes());
+                assert!(hook_marker.is_file());
+                let writer = rusqlite::Connection::open(&old_path).unwrap();
+                write_legacy_row(&writer, changed_bytes);
+            }
+        }));
+    });
+    let clear = ClearPhaseHook;
+    let interrupted = store.save(original.generation.as_deref(), b"uncommitted native record");
+    drop(clear);
+    assert_eq!(interrupted.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(store.layout().unwrap(), Layout::Legacy);
+    let abandoned_id = fs::read_to_string(&staged_marker).unwrap();
+    let abandoned = store
+        .root()
+        .join(Layout::Native.generations())
+        .join(Layout::Native.snapshot_filename(&abandoned_id));
+    let abandoned_bytes = fs::read(&abandoned).unwrap();
+    let reopened = ConfigurationStore::open_existing(store.configuration.clone()).unwrap();
+    let current = reopened.load().unwrap();
+    assert_eq!(current.payload.as_deref(), Some(changed_bytes.as_slice()));
+    assert_ne!(current.generation, original.generation);
+    assert_eq!(
+        reopened
+            .save(current.generation.as_deref(), changed_bytes)
+            .unwrap(),
+        current
+    );
+    assert_eq!(reopened.layout().unwrap(), Layout::Native);
+    assert_eq!(reopened.load().unwrap(), current);
+    assert_eq!(fs::read(abandoned).unwrap(), abandoned_bytes);
+    assert_ne!(fs::read_to_string(staged_marker).unwrap(), abandoned_id);
+}
+
 #[test]
 fn writer_rechecks_ownership_under_the_lease_before_running_its_precondition() {
     let directory = tempfile::tempdir().unwrap();
     let store = open_store(directory.path(), "writer.tests");
     let saved = store.save(None, b"original data").unwrap();
-    let marker = store.root().join(ACTIVE_GENERATION);
+    let marker = store.root().join(Layout::Native.active_generation());
     let selection = fs::read(&marker).unwrap();
-    let path = store.selected().unwrap().unwrap();
+    let path = store.selected(Layout::Native).unwrap().unwrap();
     let original = fs::read(&path).unwrap();
     let root = store.root().to_path_buf();
     PHASE_HOOK.with(|hook| {
@@ -91,10 +255,10 @@ fn reconstruction_requires_a_capture_of_the_reviewed_damaged_marker() {
     let generation = saved.generation.as_deref().unwrap();
     let preparation = store.prepare_backup(generation).unwrap();
     store.create_backup(generation, &preparation.token).unwrap();
-    let previous = store.backup_path().unwrap();
+    let previous = backup_path(&store).unwrap();
     let retained = fs::read(&previous).unwrap();
 
-    let marker = store.root().join("active-backup");
+    let marker = store.root().join(Layout::Native.active_backup());
     let reviewed = b"reviewed damaged marker";
     fs::write(&marker, reviewed).unwrap();
     let token = store.prepare_backup_rebuild(generation).unwrap();
@@ -115,7 +279,9 @@ fn reconstruction_requires_a_capture_of_the_reviewed_damaged_marker() {
     assert_eq!(fs::read(marker).unwrap(), reviewed);
     assert_eq!(fs::read(previous).unwrap(), retained);
     assert_eq!(
-        fs::read_dir(store.root().join("Backups")).unwrap().count(),
+        fs::read_dir(store.root().join(Layout::Native.backups()))
+            .unwrap()
+            .count(),
         1
     );
 }
@@ -124,22 +290,30 @@ fn reconstruction_requires_a_capture_of_the_reviewed_damaged_marker() {
 fn reconstruction_rechecks_the_previous_checkpoint_after_staging_the_new_one() {
     for legacy in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let store = open_store(directory.path(), "staged.reconstruction.tests");
-        let first = store.save(None, b"invalid product document").unwrap();
+        let owner = "staged.reconstruction.tests";
+        let payload = b"invalid product document";
+        let (store, first) = if legacy {
+            open_legacy_store(directory.path(), owner, payload)
+        } else {
+            let store = open_store(directory.path(), owner);
+            let first = store.save(None, payload).unwrap();
+            (store, first)
+        };
         let generation = first.generation.as_deref().unwrap();
         let preparation = store.prepare_backup(generation).unwrap();
         store.create_backup(generation, &preparation.token).unwrap();
-        let marker = store.root().join("active-backup");
+        let previous_layout = store.layout().unwrap();
+        let marker = store.root().join(previous_layout.active_backup());
         if legacy {
             fs::rename(
-                store.backup_path().unwrap(),
+                backup_path(&store).unwrap(),
                 store.root().join("Backups/snapshot.sqlite"),
             )
             .unwrap();
             fs::remove_file(&marker).unwrap();
         }
         let selection = fs::read(&marker).ok();
-        let previous = store.backup_path().unwrap();
+        let previous = backup_path(&store).unwrap();
         let old_bytes = fs::read(&previous).unwrap();
         let sidecar = filesystem::family_member(&previous, "-journal");
         let current = store
@@ -168,7 +342,9 @@ fn reconstruction_rechecks_the_previous_checkpoint_after_staging_the_new_one() {
         assert_eq!(fs::read(&previous).unwrap(), old_bytes);
         assert_eq!(fs::read(&sidecar).unwrap(), b"");
         assert_eq!(
-            fs::read_dir(store.root().join("Backups")).unwrap().count(),
+            fs::read_dir(store.root().join(previous_layout.backups()))
+                .unwrap()
+                .count(),
             2
         );
 
@@ -180,7 +356,7 @@ fn reconstruction_rechecks_the_previous_checkpoint_after_staging_the_new_one() {
                 .snapshot,
             current
         );
-        assert_ne!(store.backup_path().unwrap(), previous);
+        assert_ne!(backup_path(&store).unwrap(), previous);
         assert_eq!(fs::read(previous).unwrap(), old_bytes);
         assert_eq!(fs::read(sidecar).unwrap(), b"");
     }
@@ -203,7 +379,7 @@ fn check_fresh_backup_candidate_change(rebuild: bool, mutation_phase: Phase) {
     let previous = if rebuild {
         let token = store.prepare_backup(initial_generation).unwrap().token;
         store.create_backup(initial_generation, &token).unwrap();
-        let path = store.backup_path().unwrap();
+        let path = backup_path(&store).unwrap();
         let bytes = fs::read(&path).unwrap();
         Some((path, bytes))
     } else {
@@ -222,8 +398,8 @@ fn check_fresh_backup_candidate_change(rebuild: bool, mutation_phase: Phase) {
     } else {
         store.prepare_backup(generation).unwrap().token
     };
-    let backups = store.root().join("Backups");
-    let marker = store.root().join("active-backup");
+    let backups = store.root().join(Layout::Native.backups());
+    let marker = store.root().join(Layout::Native.active_backup());
     let selection = fs::read(&marker).ok();
     let staged = backups.clone();
     let previous_path = previous.as_ref().map(|(path, _)| path.clone());
@@ -274,8 +450,8 @@ fn first_save_cannot_replace_a_late_competing_selection() {
     let store = open("target");
     let rival = open("rival");
     let external = rival.save(None, b"competing initialization").unwrap();
-    let selected = rival.selected().unwrap().unwrap();
-    let marker = fs::read(rival.root().join("active-generation")).unwrap();
+    let selected = rival.selected(Layout::Native).unwrap().unwrap();
+    let marker = fs::read(rival.root().join(Layout::Native.active_generation())).unwrap();
     let root = store.root().to_owned();
     let written_marker = marker.clone();
     PHASE_HOOK.with(|hook| {
@@ -283,10 +459,15 @@ fn first_save_cannot_replace_a_late_competing_selection() {
             if phase == Phase::BeforeInitialSelectorPublication {
                 fs::copy(
                     &selected,
-                    root.join("Generations").join(selected.file_name().unwrap()),
+                    root.join(Layout::Native.generations())
+                        .join(selected.file_name().unwrap()),
                 )
                 .unwrap();
-                fs::write(root.join("active-generation"), &written_marker).unwrap();
+                fs::write(
+                    root.join(Layout::Native.active_generation()),
+                    &written_marker,
+                )
+                .unwrap();
             }
         }));
     });
@@ -296,11 +477,11 @@ fn first_save_cannot_replace_a_late_competing_selection() {
     assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
     assert_eq!(store.load().unwrap(), external);
     assert_eq!(
-        fs::read(store.root().join("active-generation")).unwrap(),
+        fs::read(store.root().join(Layout::Native.active_generation())).unwrap(),
         marker
     );
     assert_eq!(
-        fs::read_dir(store.root().join("Generations"))
+        fs::read_dir(store.root().join(Layout::Native.generations()))
             .unwrap()
             .count(),
         1
@@ -311,7 +492,7 @@ fn first_save_cannot_replace_a_late_competing_selection() {
 fn first_save_does_not_seed_over_evidence_that_arrives_during_staging() {
     for (retained, expected) in [
         ("Recovery", ErrorCode::InvalidStoredData),
-        ("Backups", ErrorCode::InvalidStoredData),
+        (Layout::Native.backups(), ErrorCode::InvalidStoredData),
         ("-journal", ErrorCode::InvalidStoredData),
         ("", ErrorCode::Conflict),
     ] {
@@ -323,7 +504,7 @@ fn first_save_does_not_seed_over_evidence_that_arrives_during_staging() {
             *hook.borrow_mut() = Some(Box::new(move |phase| {
                 if phase == Phase::FreshGenerationStaged {
                     let file = if retained.is_empty() || retained == "-journal" {
-                        let candidate = fs::read_dir(root.join("Generations"))
+                        let candidate = fs::read_dir(root.join(Layout::Native.generations()))
                             .unwrap()
                             .next()
                             .unwrap()
@@ -341,9 +522,14 @@ fn first_save_does_not_seed_over_evidence_that_arrives_during_staging() {
         let result = store.save(None, b"uncommitted first write");
         drop(clear);
         assert_eq!(result.unwrap_err().code, expected, "{retained}");
-        assert!(!store.root().join("active-generation").exists());
+        assert!(
+            !store
+                .root()
+                .join(Layout::Native.active_generation())
+                .exists()
+        );
         assert_eq!(store.load().unwrap_err().code, ErrorCode::InvalidStoredData);
-        let generations = store.root().join("Generations");
+        let generations = store.root().join(Layout::Native.generations());
         if retained.is_empty() || retained == "-journal" {
             let files = fs::read_dir(&generations)
                 .unwrap()
@@ -374,7 +560,7 @@ fn restores_preserve_competing_writes_at_a_fresh_generation() {
             let preparation = store.prepare_backup(generation).unwrap();
             store.create_backup(generation, &preparation.token).unwrap();
             let current = store.save(Some(generation), b"stored primary").unwrap();
-            let original = store.selected().unwrap().unwrap();
+            let original = store.selected(Layout::Native).unwrap().unwrap();
             let original_bytes = fs::read(&original).unwrap();
             let changed_primary = b"competing older-generation write";
             let competing = b"competing fresh-generation write";
@@ -421,7 +607,7 @@ fn restores_preserve_competing_writes_at_a_fresh_generation() {
                     ErrorCode::RestoreChanged
                 }
             );
-            assert_eq!(store.selected().unwrap().unwrap(), original);
+            assert_eq!(store.selected(Layout::Native).unwrap().unwrap(), original);
             assert_eq!(
                 fs::read(&original).unwrap(),
                 if change_primary {
@@ -433,7 +619,9 @@ fn restores_preserve_competing_writes_at_a_fresh_generation() {
             let retained = fs::read_dir(&directory)
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
-                .find(|path| path != &original && path.extension().is_some_and(|id| id == "sqlite"))
+                .find(|path| {
+                    path != &original && path.extension().is_some_and(|id| id == "snapshot")
+                })
                 .unwrap();
             let member = filesystem::family_member(&retained, changed_suffix);
             assert_eq!(fs::read(&member).unwrap(), competing);
@@ -467,7 +655,7 @@ fn stale_backup_restore_token_does_not_skip_the_final_raw_revision_check() {
     store.create_backup(generation, &preparation.token).unwrap();
     let backup = fs::OpenOptions::new()
         .write(true)
-        .open(store.backup_path().unwrap())
+        .open(backup_path(&store).unwrap())
         .unwrap();
     PHASE_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move |phase| {
@@ -499,8 +687,8 @@ fn backup_restore_rechecks_the_checkpoint_after_staging_the_new_generation() {
         let preparation = store.prepare_backup(generation).unwrap();
         store.create_backup(generation, &preparation.token).unwrap();
         let current = store.save(Some(generation), b"current primary").unwrap();
-        let primary = store.selected().unwrap().unwrap();
-        let backup = store.backup_path().unwrap();
+        let primary = store.selected(Layout::Native).unwrap().unwrap();
+        let backup = backup_path(&store).unwrap();
         let original_backup = fs::read(&backup).unwrap();
         let validated = store.read_backup().unwrap();
         let changed_path = filesystem::family_member(&backup, suffix);
@@ -524,7 +712,7 @@ fn backup_restore_rechecks_the_checkpoint_after_staging_the_new_generation() {
         drop(clear);
         let error = result.unwrap_err();
         assert_eq!(error.code, expected);
-        assert_eq!(store.selected().unwrap().unwrap(), primary);
+        assert_eq!(store.selected(Layout::Native).unwrap().unwrap(), primary);
         assert_eq!(store.load().unwrap(), current);
         assert_eq!(fs::read_dir(primary.parent().unwrap()).unwrap().count(), 1);
         assert_eq!(fs::read(&changed_path).unwrap(), competing);
@@ -552,9 +740,10 @@ fn restores_require_a_capture_of_the_reviewed_primary_selector() {
         let preparation = store.prepare_backup(generation).unwrap();
         store.create_backup(generation, &preparation.token).unwrap();
 
-        let marker = store.root().join("active-generation");
-        let generations = store.root().join("Generations");
-        let previous = generations.join(format!("{}.sqlite", fs::read_to_string(&marker).unwrap()));
+        let marker = store.root().join(Layout::Native.active_generation());
+        let generations = store.root().join(Layout::Native.generations());
+        let previous = generations
+            .join(Layout::Native.snapshot_filename(&fs::read_to_string(&marker).unwrap()));
         let previous_bytes = fs::read(&previous).unwrap();
         let reviewed = b"reviewed damaged primary selector";
         fs::write(&marker, reviewed).unwrap();
@@ -600,8 +789,13 @@ fn restores_require_a_capture_of_the_reviewed_primary_selector() {
             fs::read_dir(store.root().join("Recovery"))
                 .unwrap()
                 .any(|entry| {
-                    fs::read(entry.unwrap().path().join("active-generation"))
-                        .is_ok_and(|bytes| bytes == reviewed)
+                    fs::read(
+                        entry
+                            .unwrap()
+                            .path()
+                            .join(Layout::Native.active_generation()),
+                    )
+                    .is_ok_and(|bytes| bytes == reviewed)
                 })
         );
     }
@@ -614,11 +808,11 @@ fn invalid_selection_splice_fixture(canonical_missing: bool, prepare: bool) {
     let generation = original.generation.as_deref().unwrap();
     let preparation = store.prepare_backup(generation).unwrap();
     store.create_backup(generation, &preparation.token).unwrap();
-    let path_b = store.backup_path().unwrap();
+    let path_b = backup_path(&store).unwrap();
     let raw_b = fs::read(&path_b).unwrap();
     let current = store.save(Some(generation), b"current primary C").unwrap();
     let generation = current.generation.as_deref().unwrap();
-    let marker = store.root().join("active-backup");
+    let marker = store.root().join(Layout::Native.active_backup());
     let marker_b = fs::read(&marker).unwrap();
     let invalid = canonical_missing.then(|| Uuid::new_v4().to_string().into_bytes());
     let set_invalid = |marker: &Path, invalid: &Option<Vec<u8>>| {
@@ -682,9 +876,9 @@ fn reading_backup_never_returns_bytes_from_another_selection() {
     let generation = first.generation.as_deref().unwrap();
     let preparation = store.prepare_backup(generation).unwrap();
     store.create_backup(generation, &preparation.token).unwrap();
-    let marker = store.root().join("active-backup");
+    let marker = store.root().join(Layout::Native.active_backup());
     let first_marker = fs::read(&marker).unwrap();
-    let first_path = store.backup_path().unwrap();
+    let first_path = backup_path(&store).unwrap();
     let first_bytes = fs::read(&first_path).unwrap();
 
     let current = store
@@ -694,7 +888,7 @@ fn reading_backup_never_returns_bytes_from_another_selection() {
     let preparation = store.prepare_backup_rebuild(generation).unwrap();
     store.rebuild_backup(generation, &preparation).unwrap();
     let second_marker = fs::read(&marker).unwrap();
-    let second_path = store.backup_path().unwrap();
+    let second_path = backup_path(&store).unwrap();
     let second_bytes = fs::read(&second_path).unwrap();
     fs::write(&marker, first_marker).unwrap();
     assert_eq!(store.read_backup().unwrap().snapshot, first);
@@ -735,16 +929,16 @@ fn backup_rotation_acknowledges_only_the_published_snapshot() {
     let generation = previous.generation.as_deref().unwrap();
     let preparation = store.prepare_backup(generation).unwrap();
     store.create_backup(generation, &preparation.token).unwrap();
-    let selected = store.backup_path().unwrap();
+    let selected = backup_path(&store).unwrap();
     let competing_id = Uuid::new_v4().to_string();
-    let competing = selected.with_file_name(format!("{competing_id}.sqlite"));
+    let competing = selected.with_file_name(Layout::Native.snapshot_filename(&competing_id));
     let previous_bytes = fs::read(&selected).unwrap();
     fs::write(&competing, &previous_bytes).unwrap();
 
     let current = store.save(Some(generation), b"current").unwrap();
     let generation = current.generation.as_deref().unwrap();
     let preparation = store.prepare_backup(generation).unwrap();
-    let marker = store.root().join("active-backup");
+    let marker = store.root().join(Layout::Native.active_backup());
     PHASE_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move |phase| {
             if phase == Phase::BackupPublished {
@@ -760,18 +954,15 @@ fn backup_rotation_acknowledges_only_the_published_snapshot() {
     assert_eq!(store.read_backup().unwrap().snapshot, previous);
     assert_eq!(fs::read(&competing).unwrap(), previous_bytes);
     assert_eq!(
-        database::read_snapshot(
-            &selected,
-            &store.configuration,
-            SnapshotRead::VerifiedReadOnly
-        )
-        .unwrap(),
+        native_snapshot::read(&selected, &store.configuration)
+            .unwrap()
+            .into_snapshot(),
         current
     );
 }
 
 #[test]
-fn checkpoint_readback_rejects_wrong_checksum_for_the_expected_payload() {
+fn checkpoint_readback_rejects_payload_with_wrong_checksum() {
     let directory = tempfile::tempdir().unwrap();
     let store = open_store(directory.path(), "checkpoint.checksum.tests");
     let saved = store.save(None, b"original payload").unwrap();
@@ -782,12 +973,13 @@ fn checkpoint_readback_rejects_wrong_checksum_for_the_expected_payload() {
     PHASE_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move |phase| {
             if phase == Phase::BackupPublished {
-                let id = fs::read_to_string(root.join(ACTIVE_BACKUP)).unwrap();
-                let path = root.join(BACKUPS).join(format!("{id}.sqlite"));
-                let database = rusqlite::Connection::open(path).unwrap();
-                database
-                    .execute("UPDATE store_state SET digest=?1", ["0".repeat(64)])
-                    .unwrap();
+                let id = fs::read_to_string(root.join(Layout::Native.active_backup())).unwrap();
+                let path = root
+                    .join(Layout::Native.backups())
+                    .join(Layout::Native.snapshot_filename(&id));
+                let mut bytes = fs::read(&path).unwrap();
+                *bytes.last_mut().unwrap() ^= 0xff;
+                fs::write(path, bytes).unwrap();
             }
         }));
     });
@@ -798,7 +990,7 @@ fn checkpoint_readback_rejects_wrong_checksum_for_the_expected_payload() {
     drop(clear);
 
     assert_eq!(error.code, ErrorCode::InvalidStoredData);
-    let corrupt = store.backup_path().unwrap();
+    let corrupt = backup_path(&store).unwrap();
     let preserved = error
         .recovery_directory
         .unwrap()
@@ -817,20 +1009,17 @@ fn backup_rotation_rejects_staged_destination_aba_without_overwriting_unreviewed
             let generation = original.generation.as_deref().unwrap();
             let preparation = store.prepare_backup(generation).unwrap();
             store.create_backup(generation, &preparation.token).unwrap();
-            let path_a = store.backup_path().unwrap();
+            let path_a = backup_path(&store).unwrap();
             let raw_a = fs::read(&path_a).unwrap();
             let id_b = Uuid::new_v4().to_string();
-            let path_b = store.root().join("Backups").join(format!("{id_b}.sqlite"));
-            fs::copy(&path_a, &path_b).unwrap();
+            let path_b = store
+                .root()
+                .join(Layout::Native.backups())
+                .join(Layout::Native.snapshot_filename(&id_b));
             let payload_b = b"only retained unreviewed backup B";
-            let external = rusqlite::Connection::open(&path_b).unwrap();
-            external
-                .execute(
-                    "UPDATE store_state SET payload=?1,digest=?2 WHERE id=1",
-                    rusqlite::params![payload_b, crate::snapshot::payload_digest(payload_b)],
-                )
-                .unwrap();
-            drop(external);
+            let (staged_b, _) =
+                native_snapshot::stage_new(store.root(), &store.configuration, payload_b).unwrap();
+            fs::copy(&staged_b, &path_b).unwrap();
             let raw_b = fs::read(&path_b).unwrap();
             let current = if primary_equals_backup {
                 original
@@ -839,7 +1028,7 @@ fn backup_rotation_rejects_staged_destination_aba_without_overwriting_unreviewed
             };
             let generation = current.generation.as_deref().unwrap();
             let preparation = store.prepare_backup(generation).unwrap();
-            let marker = store.root().join("active-backup");
+            let marker = store.root().join(Layout::Native.active_backup());
             let marker_a = fs::read(&marker).unwrap();
             let hook_marker = marker.clone();
             let hook_marker_a = marker_a.clone();
@@ -894,20 +1083,15 @@ fn backup_preparation_rejects_staged_aba_between_revision_and_capture() {
     let generation = current.generation.as_deref().unwrap();
     let revision = store.backup_revision().unwrap();
     let initial = store.backup_token(BackupPurpose::Rotate, generation, &revision);
-    let path = store.backup_path().unwrap();
+    let path = backup_path(&store).unwrap();
     let raw_a = fs::read(&path).unwrap();
 
     // Deterministically model an uncooperative writer at the private phase
     // boundaries, rather than relying on concurrent timing or host callbacks.
     let payload_b = b"unreviewed backup B";
-    let external = rusqlite::Connection::open(&path).unwrap();
-    external
-        .execute(
-            "UPDATE store_state SET payload=?1,digest=?2 WHERE id=1",
-            rusqlite::params![payload_b, crate::snapshot::payload_digest(payload_b)],
-        )
-        .unwrap();
-    drop(external);
+    let (staged_b, _) =
+        native_snapshot::stage_new(store.root(), &store.configuration, payload_b).unwrap();
+    fs::copy(&staged_b, &path).unwrap();
     let captured = store.capture_backup_locked(&revision, None, |_, _, _| ());
     fs::write(&path, &raw_a).unwrap();
     assert_eq!(
@@ -938,11 +1122,14 @@ fn backup_preparation_rejects_staged_marker_aba_with_two_stable_files() {
         .save(Some(generation), b"unreviewed backup B")
         .unwrap();
     let id_b = Uuid::new_v4().to_string();
-    let path_b = store.root().join("Backups").join(format!("{id_b}.sqlite"));
-    fs::copy(store.selected().unwrap().unwrap(), &path_b).unwrap();
-    let marker = store.root().join("active-backup");
+    let path_b = store
+        .root()
+        .join(Layout::Native.backups())
+        .join(Layout::Native.snapshot_filename(&id_b));
+    fs::copy(store.selected(Layout::Native).unwrap().unwrap(), &path_b).unwrap();
+    let marker = store.root().join(Layout::Native.active_backup());
     let marker_a = fs::read(&marker).unwrap();
-    let path_a = store.backup_path().unwrap();
+    let path_a = backup_path(&store).unwrap();
     let raw_a = fs::read(&path_a).unwrap();
     let raw_b = fs::read(&path_b).unwrap();
     let revision = store.backup_revision().unwrap();
@@ -964,14 +1151,17 @@ fn backup_preparation_rejects_staged_marker_aba_with_two_stable_files() {
 fn backup_preparation_rejects_staged_legacy_presence_aba() {
     for initially_present in [true, false] {
         let directory = tempfile::tempdir().unwrap();
-        let store = open_store(directory.path(), "staged.rotation.tests");
-        let original = store.save(None, b"reviewed primary").unwrap();
+        let (store, original) = open_legacy_store(
+            directory.path(),
+            "staged.rotation.tests",
+            b"reviewed primary",
+        );
         let generation = original.generation.as_deref().unwrap();
         let preparation = store.prepare_backup(generation).unwrap();
         store.create_backup(generation, &preparation.token).unwrap();
         let path = store.root().join("Backups/snapshot.sqlite");
-        fs::rename(store.backup_path().unwrap(), &path).unwrap();
-        fs::remove_file(store.root().join("active-backup")).unwrap();
+        fs::rename(backup_path(&store).unwrap(), &path).unwrap();
+        fs::remove_file(store.root().join(Layout::Legacy.active_backup())).unwrap();
         let raw = fs::read(&path).unwrap();
         if !initially_present {
             fs::remove_file(&path).unwrap();

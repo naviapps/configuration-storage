@@ -3,10 +3,8 @@ use crate::{
     Snapshot,
     database::{self, SnapshotRead},
     digest_hex,
-    filesystem::{
-        self, ACTIVE_BACKUP, ACTIVE_GENERATION, BACKUPS, GENERATIONS, LEGACY_BACKUP_FILE,
-    },
-    hash_length_prefixed,
+    filesystem::{self, Layout},
+    hash_length_prefixed, native_snapshot,
     snapshot::VerifiedSnapshot,
 };
 use sha2::{Digest, Sha256};
@@ -41,6 +39,8 @@ enum BackupPurpose {
 
 #[derive(PartialEq, Eq)]
 struct BackupRevision {
+    primary_layout: Layout,
+    backup_layout: Layout,
     primary: filesystem::SelectionFingerprint,
     backup: filesystem::BackupFingerprint,
 }
@@ -56,6 +56,9 @@ fn valid_owner(bytes: &[u8]) -> bool {
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
 }
+
+const OWNER_MARKER: &str = "store-owner";
+const NATIVE_OWNER_PREFIX: &str = "v2:";
 
 /// The host's policy for the current storage-verified checkpoint.
 pub enum CheckpointAction {
@@ -111,16 +114,25 @@ impl ConfigurationStore {
 
     fn initialize(&self) -> Result<(), Failure> {
         filesystem::directory(self.root())?;
-        let marker = self.root().join("store-owner");
-        let owner = self.configuration.owner.as_bytes();
+        let marker = self.root().join(OWNER_MARKER);
+        let check_owner = || -> Result<(), Failure> {
+            let owner = filesystem::small_file(&marker)?;
+            if owner == self.configuration.owner.as_bytes()
+                || owner == self.native_owner().as_bytes()
+            {
+                Ok(())
+            } else {
+                Err(Failure::new(ErrorCode::OwnerMismatch))
+            }
+        };
         let unclaimed_entries = || -> Result<bool, Failure> {
             Ok(fs::read_dir(self.root())?
                 .any(|item| item.map_or(true, |entry| entry.file_name() != "store.lock")))
         };
         let has_owner = filesystem::exists(&marker)?;
         // Check ownership before creating even a lock file in an established root.
-        if has_owner && filesystem::small_file(&marker)? != owner {
-            return Err(Failure::new(ErrorCode::OwnerMismatch));
+        if has_owner {
+            check_owner()?;
         }
         let _lease = if !has_owner && unclaimed_entries()? {
             if !filesystem::exists(&self.root().join("store.lock"))? {
@@ -133,38 +145,44 @@ impl ConfigurationStore {
             filesystem::lock(self.root())?
         };
         if filesystem::exists(&marker)? {
-            if filesystem::small_file(&marker)? != owner {
-                return Err(Failure::new(ErrorCode::OwnerMismatch));
-            }
+            check_owner()?;
         } else {
             if unclaimed_entries()? {
                 return Err(Failure::new(ErrorCode::OwnerMismatch));
             }
-            filesystem::publish_new(&marker, owner)?;
+            filesystem::publish_new(&marker, self.native_owner().as_bytes())?;
         }
         Ok(())
     }
 
-    fn require_existing_owner(&self) -> Result<(), Failure> {
+    fn native_owner(&self) -> String {
+        [NATIVE_OWNER_PREFIX, &self.configuration.owner].concat()
+    }
+
+    pub(crate) fn layout(&self) -> Result<Layout, Failure> {
         filesystem::existing_directory(self.root())?;
-        let marker = self.root().join("store-owner");
+        let marker = self.root().join(OWNER_MARKER);
         if !filesystem::exists(&marker)? {
             return Err(Failure::new(ErrorCode::OwnerMismatch));
         }
-        let owner = filesystem::small_file(&marker)?;
-        if !valid_owner(&owner) {
+        let marker = filesystem::small_file(&marker)?;
+        let (owner, layout) = match marker.strip_prefix(NATIVE_OWNER_PREFIX.as_bytes()) {
+            Some(owner) => (owner, Layout::Native),
+            None => (marker.as_slice(), Layout::Legacy),
+        };
+        if !valid_owner(owner) {
             return Err(Failure::new(ErrorCode::InvalidStoredData));
         }
         if owner != self.configuration.owner.as_bytes() {
             return Err(Failure::new(ErrorCode::OwnerMismatch));
         }
-        Ok(())
+        Ok(layout)
     }
 
     fn lock_existing(&self) -> Result<fs::File, Failure> {
-        self.require_existing_owner()?;
+        self.layout()?;
         let lease = filesystem::existing_lock(self.root())?;
-        self.require_existing_owner()?;
+        self.layout()?;
         Ok(lease)
     }
 
@@ -178,52 +196,49 @@ impl ConfigurationStore {
         if matches!(self.admission, Admission::ExistingOnly) {
             return self.lock_existing();
         }
-        filesystem::existing_directory(self.root())?;
-        if filesystem::small_file(&self.root().join("store-owner"))?
-            != self.configuration.owner.as_bytes()
-        {
-            return Err(Failure::new(ErrorCode::OwnerMismatch));
-        }
+        self.layout()?;
         #[cfg(test)]
         tests::phase(tests::Phase::BeforeOwnedLock);
         let lease = filesystem::lock(self.root())?;
-        self.require_existing_owner()?;
+        self.layout()?;
         Ok(lease)
     }
-    fn selected(&self) -> Result<Option<PathBuf>, Failure> {
-        self.selected_excluding_reservation(None)
+    fn selected(&self, layout: Layout) -> Result<Option<PathBuf>, Failure> {
+        self.selected_excluding_reservation(layout, None)
     }
     fn selected_excluding_reservation(
         &self,
+        layout: Layout,
         reservation: Option<&OsStr>,
     ) -> Result<Option<PathBuf>, Failure> {
-        let marker = self.root().join(ACTIVE_GENERATION);
-        let Some(filename) = filesystem::read_selector(&marker, filesystem::snapshot_filename)?
+        let marker = self.root().join(layout.active_generation());
+        let Some(filename) = filesystem::read_selector(&marker, |id| layout.snapshot_filename(id))?
         else {
-            if filesystem::exists(&self.root().join(ACTIVE_BACKUP))? {
+            if filesystem::exists(&self.root().join(layout.active_backup()))? {
                 return Err(Failure::new(ErrorCode::InvalidStoredData));
             }
-            for name in [GENERATIONS, BACKUPS, "Recovery"] {
-                let directory = self.root().join(name);
-                if filesystem::exists(&directory)? {
-                    filesystem::existing_directory(&directory)?;
-                    for entry in fs::read_dir(directory)? {
-                        if name == GENERATIONS {
-                            let entry =
-                                entry.map_err(|_| Failure::new(ErrorCode::InvalidStoredData))?;
-                            if reservation == Some(entry.file_name().as_os_str())
-                                || filesystem::is_generation_stage(&entry)?
-                            {
-                                continue;
-                            }
-                        }
+            let recovery = self.root().join("Recovery");
+            if filesystem::exists(&recovery)? {
+                filesystem::existing_directory(&recovery)?;
+                if fs::read_dir(recovery)?.next().transpose()?.is_some() {
+                    return Err(Failure::new(ErrorCode::InvalidStoredData));
+                }
+            }
+            if layout == Layout::Native {
+                // The owner marker committed native selection. Legacy evidence
+                // remains useful for recovery, but cannot authorize a fresh seed.
+                let legacy = Layout::Legacy;
+                for name in [legacy.active_generation(), legacy.active_backup()] {
+                    if filesystem::exists(&self.root().join(name))? {
                         return Err(Failure::new(ErrorCode::InvalidStoredData));
                     }
                 }
+                self.require_unselected_directories(legacy, None)?;
             }
+            self.require_unselected_directories(layout, reservation)?;
             return Ok(None);
         };
-        let directory = self.root().join(GENERATIONS);
+        let directory = self.root().join(layout.generations());
         filesystem::existing_directory(&directory)?;
         let path = directory.join(filename);
         if !filesystem::exists(&path)? {
@@ -231,57 +246,70 @@ impl ConfigurationStore {
         }
         Ok(Some(path))
     }
-    fn preserve_interrupted(&self, path: &Path) -> Result<Option<PathBuf>, Failure> {
-        if filesystem::has_sidecars(path)? {
-            return filesystem::preserve_family(path, self.root()).map(Some);
-        }
-        Ok(None)
-    }
-    fn preserve_error(
+
+    fn require_unselected_directories(
         &self,
-        mut error: Failure,
-        path: &Path,
-        original: Option<PathBuf>,
-    ) -> Failure {
-        if error.recovery_directory.is_none() {
-            // SQLite may already have consumed a journal. Expose the completed
-            // pre-open capture rather than replacing it with a later copy.
-            error.recovery_directory = original.or_else(|| {
-                if matches!(
-                    error.code,
-                    ErrorCode::Busy
-                        | ErrorCode::Conflict
-                        | ErrorCode::OwnerMismatch
-                        | ErrorCode::RawRecoveryLimitExceeded
-                        | ErrorCode::UnsupportedFormatVersion
-                ) {
-                    None
-                } else {
-                    filesystem::preserve_family(path, self.root()).ok()
+        layout: Layout,
+        reservation: Option<&OsStr>,
+    ) -> Result<(), Failure> {
+        for name in [layout.generations(), layout.backups()] {
+            let directory = self.root().join(name);
+            if filesystem::exists(&directory)? {
+                filesystem::existing_directory(&directory)?;
+                for entry in fs::read_dir(directory)? {
+                    if name == layout.generations() {
+                        let entry =
+                            entry.map_err(|_| Failure::new(ErrorCode::InvalidStoredData))?;
+                        if reservation == Some(entry.file_name().as_os_str())
+                            || filesystem::is_generation_stage(&entry)?
+                        {
+                            continue;
+                        }
+                    }
+                    return Err(Failure::new(ErrorCode::InvalidStoredData));
                 }
-            });
+            }
+        }
+        Ok(())
+    }
+    fn preserve_error(&self, mut error: Failure, path: &Path) -> Failure {
+        if error.recovery_directory.is_none()
+            && !matches!(
+                error.code,
+                ErrorCode::Busy
+                    | ErrorCode::Conflict
+                    | ErrorCode::OwnerMismatch
+                    | ErrorCode::RawRecoveryLimitExceeded
+                    | ErrorCode::UnsupportedFormatVersion
+            )
+        {
+            error.recovery_directory = filesystem::preserve_family(path, self.root()).ok();
         }
         error
     }
-    fn with_preserved_family<T>(
+    fn read_primary(
         &self,
         path: &Path,
-        operation: impl FnOnce() -> Result<T, Failure>,
-    ) -> Result<T, Failure> {
-        let original = self.preserve_interrupted(path)?;
-        operation().map_err(|error| self.preserve_error(error, path, original))
+        layout: Layout,
+        expected_family: Option<[u8; 32]>,
+    ) -> Result<VerifiedSnapshot, Failure> {
+        match layout {
+            Layout::Legacy => database::read_captured(path, &self.configuration, expected_family)
+                .map(|(row, _)| row),
+            Layout::Native => native_snapshot::read(path, &self.configuration),
+        }
+        .map_err(|error| self.preserve_error(error, path))
     }
     pub fn load(&self) -> Result<Snapshot, Failure> {
         let _lease = self.lock()?;
-        let Some(path) = self.selected()? else {
+        let layout = self.layout()?;
+        let Some(path) = self.selected(layout)? else {
             return Ok(Snapshot {
                 generation: None,
                 payload: None,
             });
         };
-        self.with_preserved_family(&path, || {
-            database::read_snapshot(&path, &self.configuration, SnapshotRead::Live)
-        })
+        Ok(self.read_primary(&path, layout, None)?.into_snapshot())
     }
     fn validate_payload_size(&self, payload: &[u8]) -> Result<(), Failure> {
         if payload.len() > self.configuration.maximum_payload_bytes {
@@ -310,7 +338,7 @@ impl ConfigurationStore {
     /// Check a host precondition under the store lease before saving opaque bytes.
     ///
     /// The check runs once after validating the arguments and acquiring the lease,
-    /// before opening or creating the selected database for writing. A failed check
+    /// before opening or creating the selected snapshot for writing. A failed check
     /// returns the host's error without attempting the save. The check should not
     /// call into this store. The lease coordinates only users of this store.
     pub fn save_generation_checked<E: From<Failure>>(
@@ -330,44 +358,84 @@ impl ConfigurationStore {
         }
         let _lease = self.lock()?;
         check()?;
-        let result = if let Some(path) = self.selected()? {
-            self.with_preserved_family(&path, || {
-                database::update(&path, &self.configuration, expected_generation, payload)
+        self.save_locked(expected_generation, payload)
+            .map_err(E::from)
+    }
+
+    fn save_locked(&self, expected: Option<&str>, payload: &[u8]) -> Result<String, Failure> {
+        let layout = self.layout()?;
+        let changed = ErrorCode::Conflict;
+        let legacy_revision = (layout == Layout::Legacy)
+            .then(|| filesystem::selection_fingerprint_at(self.root(), layout))
+            .transpose()?;
+        let path = self.selected(layout)?;
+        if legacy_revision
+            .as_ref()
+            .is_some_and(|revision| revision.family_digest.is_some() != path.is_some())
+        {
+            return Err(Failure::new(changed));
+        }
+        let current = path
+            .as_ref()
+            .map(|path| {
+                let family = legacy_revision
+                    .as_ref()
+                    .and_then(|revision| revision.family_digest);
+                self.read_primary(path, layout, family)
             })
-        } else {
-            if expected_generation.is_some() {
-                return Err(Failure::new(ErrorCode::Conflict).into());
+            .transpose()?;
+        if current.as_ref().map(|row| row.generation.as_str()) != expected {
+            return Err(Failure::new(changed));
+        }
+        let unchanged = current.as_ref().filter(|row| row.payload == payload);
+        if let (Layout::Native, Some(path)) = (layout, path) {
+            if let Some(row) = unchanged {
+                return Ok(row.generation.clone());
             }
-            self.publish_generation(
-                payload,
-                SelectorPublication::Create,
-                ErrorCode::Conflict,
-                |candidate| {
-                    if self
-                        .selected_excluding_reservation(Some(candidate))?
+            let (temporary, generation) =
+                native_snapshot::stage_new(path.parent().unwrap(), &self.configuration, payload)?;
+            if self.layout()? != layout
+                || self.selected(layout)?.as_deref() != Some(path.as_path())
+                || Some(self.read_primary(&path, layout, None)?.generation.as_str()) != expected
+            {
+                return Err(Failure::new(changed));
+            }
+            filesystem::atomic_replace(&temporary, &path)?;
+            return Ok(generation);
+        }
+        self.publish_generation(
+            layout,
+            payload,
+            unchanged,
+            SelectorPublication::Create,
+            changed,
+            |reservation| {
+                if let Some(revision) = &legacy_revision
+                    && &filesystem::selection_fingerprint_at(self.root(), layout)? != revision
+                {
+                    return Err(Failure::new(changed));
+                }
+                if current.is_none()
+                    && self
+                        .selected_excluding_reservation(layout, reservation)?
                         .is_some()
-                    {
-                        return Err(Failure::new(ErrorCode::Conflict));
-                    }
-                    Ok(())
-                },
-            )
-        };
-        result.map_err(E::from)
+                {
+                    return Err(Failure::new(changed));
+                }
+                Ok(())
+            },
+        )
     }
-    fn backup_path(&self) -> Result<PathBuf, Failure> {
-        self.backup_path_at(self.root())
-    }
-    fn backup_path_at(&self, root: &Path) -> Result<PathBuf, Failure> {
-        let directory = root.join(BACKUPS);
+    fn backup_path_at(&self, root: &Path, layout: Layout) -> Result<PathBuf, Failure> {
+        let directory = root.join(layout.backups());
         if filesystem::exists(&directory)? {
             filesystem::existing_directory(&directory)?;
         }
-        let marker = root.join(ACTIVE_BACKUP);
-        let filename =
-            filesystem::read_selector(&marker, filesystem::snapshot_filename).map_err(|error| {
+        let marker = root.join(layout.active_backup());
+        let filename = filesystem::read_selector(&marker, |id| layout.snapshot_filename(id))
+            .map_err(|error| {
                 if error.code == ErrorCode::InvalidStoredData {
-                    self.invalid_backup_selection_at(root)
+                    self.invalid_backup_selection_at(root, &marker)
                 } else {
                     error
                 }
@@ -375,23 +443,28 @@ impl ConfigurationStore {
         if let Some(filename) = filename {
             let path = directory.join(filename);
             if !filesystem::exists(&path)? {
-                return Err(self.invalid_backup_selection_at(root));
+                return Err(self.invalid_backup_selection_at(root, &marker));
             }
             return Ok(path);
         }
         // Existing fixed-name checkpoints remain readable until the first fresh
         // publication. Selection loss must not silently adopt a retained file.
-        if filesystem::exists(&directory)? && !filesystem::legacy_backup_only(&directory)? {
-            return Err(Failure::new(ErrorCode::InvalidStoredData));
+        if filesystem::exists(&directory)? {
+            let unselected = match layout {
+                Layout::Legacy => filesystem::legacy_backup_only(&directory)?,
+                Layout::Native => fs::read_dir(&directory)?.next().transpose()?.is_none(),
+            };
+            if !unselected {
+                return Err(Failure::new(ErrorCode::InvalidStoredData));
+            }
         }
-        Ok(directory.join(LEGACY_BACKUP_FILE))
+        Ok(directory.join(layout.snapshot_filename(filesystem::LEGACY_BACKUP_STEM)))
     }
-    fn invalid_backup_selection_at(&self, root: &Path) -> Failure {
+    fn invalid_backup_selection_at(&self, root: &Path, marker: &Path) -> Failure {
         let mut error = Failure::new(ErrorCode::InvalidStoredData);
         // Never expose a recovery location inside a temporary review mirror.
         if root == self.root() {
-            error.recovery_directory =
-                filesystem::preserve_family(&root.join(ACTIVE_BACKUP), root).ok();
+            error.recovery_directory = filesystem::preserve_family(marker, root).ok();
         }
         error
     }
@@ -422,12 +495,12 @@ impl ConfigurationStore {
         current: Option<&VerifiedSnapshot>,
         project: impl FnOnce(String, &[u8], &BackupRevision, bool) -> T,
     ) -> Result<(T, f64, BackupRevision), Failure> {
-        let path = self.backup_path()?;
+        let revision = self.backup_revision()?;
+        let path = self.backup_path_at(self.root(), revision.backup_layout)?;
         self.require_clean_backup_path(&path)?;
         if !filesystem::exists(&path)? {
             return Err(Failure::new(ErrorCode::BackupMissing));
         }
-        let revision = self.backup_revision()?;
         // Decode the same privately verified selector and family that the
         // returned token attests, then reject changes still visible after capture.
         let (snapshot, modified_at) = self
@@ -481,7 +554,7 @@ impl ConfigurationStore {
         digest_hex(identity.finalize().into())
     }
     /// Returns bytes for host validation and a token binding the backup plus the current
-    /// raw selection (marker and SQLite family). Refresh after any selection change,
+    /// raw selection. Refresh after any selection change,
     /// including damage or removal; no payload interpretation is used for that binding.
     pub fn read_backup(&self) -> Result<BackupSnapshot, Failure> {
         let _lease = self.lock()?;
@@ -543,7 +616,7 @@ impl ConfigurationStore {
         expected_generation: &str,
     ) -> Result<(Result<CapturedBackup<Snapshot>, Failure>, BackupRevision), Failure> {
         let _lease = self.lock()?;
-        self.backup_source(expected_generation, |_| ())?;
+        self.backup_source(expected_generation)?;
         let revision = self.backup_revision()?;
         #[cfg(test)]
         tests::phase(tests::Phase::PreparationAdmitted);
@@ -562,7 +635,7 @@ impl ConfigurationStore {
         current: Option<&VerifiedSnapshot>,
         project: impl FnOnce(String, &[u8], bool) -> T,
     ) -> Result<CapturedBackup<T>, Failure> {
-        let path = self.backup_path()?;
+        let path = self.backup_path_at(self.root(), revision.backup_layout)?;
         self.require_clean_backup_path(&path)?;
         #[cfg(test)]
         tests::phase(tests::Phase::CapturePathResolved);
@@ -580,11 +653,11 @@ impl ConfigurationStore {
         // A matching raw digest can describe an invalid selector or ignore an
         // unselected copied file. Resolve the PRIVATE mirror with the live store's
         // rules before choosing either returned bytes, absence or destination.
-        let captured = self.backup_path_at(workspace.path())?;
+        let captured = self.backup_path_at(workspace.path(), revision.backup_layout)?;
         self.require_clean_backup_path(&captured)?;
         let path = self
             .root()
-            .join(BACKUPS)
+            .join(revision.backup_layout.backups())
             .join(captured.file_name().unwrap());
         if !filesystem::exists(&captured)? {
             return Ok(CapturedBackup {
@@ -592,13 +665,21 @@ impl ConfigurationStore {
                 snapshot: None,
             });
         }
-        let snapshot = database::with_snapshot(
-            &captured,
-            &self.configuration,
-            current.map_or(SnapshotRead::VerifiedReadOnly, SnapshotRead::CheckpointOf),
-            |row, matches| Ok(project(row.generation, row.payload, matches)),
-        )
-        .map_err(|error| self.preserve_error(error, &path, None))?;
+        let snapshot = match revision.backup_layout {
+            Layout::Legacy => database::with_snapshot(
+                &captured,
+                &self.configuration,
+                current.map_or(SnapshotRead::VerifiedReadOnly, SnapshotRead::CheckpointOf),
+                |row, matches| Ok(project(row.generation, row.payload, matches)),
+            ),
+            Layout::Native => native_snapshot::read(&captured, &self.configuration).map(|row| {
+                let matches = current.is_some_and(|current| {
+                    current.generation == row.generation && current.payload == row.payload
+                });
+                project(row.generation, &row.payload, matches)
+            }),
+        }
+        .map_err(|error| self.preserve_error(error, &path))?;
         let modified_at = filesystem::modification_time(&fs::metadata(&path)?)?;
         Ok(CapturedBackup {
             path,
@@ -614,18 +695,19 @@ impl ConfigurationStore {
         let workspace = tempfile::Builder::new()
             .prefix("configuration-backup-review-")
             .tempdir()?;
-        let directory = workspace.path().join(BACKUPS);
+        let layout = revision.backup_layout;
+        let directory = workspace.path().join(layout.backups());
         fs::create_dir(&directory)?;
-        let marker = self.root().join(ACTIVE_BACKUP);
+        let marker = self.root().join(layout.active_backup());
         if filesystem::exists(&marker)? {
-            filesystem::private_new_file(&workspace.path().join(ACTIVE_BACKUP))?
+            filesystem::private_new_file(&workspace.path().join(layout.active_backup()))?
                 .write_all(&filesystem::small_file(&marker)?)?;
         }
         filesystem::copy_family_into(path, &directory, false)?;
         // Compare the copied selector AND family to the exact outer revision,
         // including absence. Independent before/after source hashes could accept
         // A -> B (copied and decoded) -> A with a token that only authorizes A.
-        if filesystem::backup_fingerprint(workspace.path(), None)? != revision.backup {
+        if filesystem::backup_fingerprint_at(workspace.path(), None, layout)? != revision.backup {
             return Err(Failure::new(ErrorCode::BackupChanged));
         }
         Ok(workspace)
@@ -646,7 +728,7 @@ impl ConfigurationStore {
         }
         #[cfg(test)]
         tests::phase(tests::Phase::RotationAdmitted);
-        let current = self.backup_source(expected_generation, |row| row.into_owned())?;
+        let current = self.backup_source(expected_generation)?;
         // The comparison and replacement path must use the same captured raw
         // revision. Re-resolving a live selector after review could
         // retain path B while an A -> B -> A selector change passes validation.
@@ -655,35 +737,33 @@ impl ConfigurationStore {
         #[cfg(test)]
         tests::phase(tests::Phase::RotationCaptured);
         let replace = match captured.snapshot {
-            Some((true, modified_at)) => {
+            Some((true, modified_at)) if revision.primary_layout == revision.backup_layout => {
                 #[cfg(test)]
                 tests::phase(tests::Phase::BeforeRotationPublication);
                 self.require_backup_revision(&revision, None)?;
                 return Ok(self.backup_snapshot(current.into_snapshot(), modified_at, &revision));
             }
-            Some((false, _)) => Some(captured.path),
-            None => None,
+            Some(_)
+                if revision.primary_layout == Layout::Native
+                    && revision.backup_layout == Layout::Native =>
+            {
+                Some(captured.path)
+            }
+            _ => None,
         };
         self.publish_backup(current, replace.as_deref(), &revision)
     }
 
-    fn backup_source<T>(
-        &self,
-        expected_generation: &str,
-        project: impl FnOnce(VerifiedSnapshot<&[u8]>) -> T,
-    ) -> Result<T, Failure> {
+    fn backup_source(&self, expected_generation: &str) -> Result<VerifiedSnapshot, Failure> {
+        let layout = self.layout()?;
         let source = self
-            .selected()?
+            .selected(layout)?
             .ok_or_else(|| Failure::new(ErrorCode::NotInitialized))?;
-        let current = self.with_preserved_family(&source, || {
-            database::with_snapshot(
-                &source,
-                &self.configuration,
-                SnapshotRead::VerifiedReadOnly,
-                |row, _| Ok((row.generation == expected_generation).then(|| project(row))),
-            )
-        })?;
-        current.ok_or_else(|| Failure::new(ErrorCode::Conflict))
+        let current = self.read_primary(&source, layout, None)?;
+        if current.generation != expected_generation {
+            return Err(Failure::new(ErrorCode::Conflict));
+        }
+        Ok(current)
     }
 
     fn publish_backup(
@@ -692,22 +772,31 @@ impl ConfigurationStore {
         replace: Option<&Path>,
         revision: &BackupRevision,
     ) -> Result<BackupSnapshot, Failure> {
-        let directory = self.root().join(BACKUPS);
+        let layout = revision.primary_layout;
+        let directory = self.root().join(layout.backups());
         filesystem::directory(&directory)?;
-        let temporary = tempfile::Builder::new()
-            .prefix(".backup-")
-            .make_in(self.root(), filesystem::private_new_file)?;
-        let temporary = temporary.into_temp_path();
-        database::initialize_checkpoint(&temporary, &self.configuration, &current)?;
-        let matches_current = database::with_snapshot(
-            &temporary,
-            &self.configuration,
-            SnapshotRead::CheckpointOf(&current),
-            |_, matches| Ok(matches),
-        )?;
-        if !matches_current {
-            return Err(Failure::new(ErrorCode::Conflict));
-        }
+        let temporary = match layout {
+            Layout::Native => {
+                native_snapshot::stage_checkpoint(self.root(), &self.configuration, &current)?
+            }
+            Layout::Legacy => {
+                let temporary = tempfile::Builder::new()
+                    .prefix(".backup-")
+                    .make_in(self.root(), filesystem::private_new_file)?
+                    .into_temp_path();
+                database::initialize_checkpoint(&temporary, &self.configuration, &current)?;
+                let matches = database::with_snapshot(
+                    &temporary,
+                    &self.configuration,
+                    SnapshotRead::CheckpointOf(&current),
+                    |_, matches| Ok(matches),
+                )?;
+                if !matches {
+                    return Err(Failure::new(ErrorCode::Conflict));
+                }
+                temporary
+            }
+        };
         if let Some(destination) = replace {
             // Ordinary checkpoint rotation replaces only a verified healthy
             // selection. Reconstruction always takes the fresh-file path below.
@@ -717,11 +806,11 @@ impl ConfigurationStore {
             filesystem::atomic_replace(&temporary, destination)?;
             return self.acknowledge_checkpoint(current);
         }
-        Self::publish_fresh_database(
+        Self::publish_fresh_snapshot(
             temporary,
-            None,
             &directory,
-            &self.root().join(ACTIVE_BACKUP),
+            &self.root().join(layout.active_backup()),
+            layout,
             ErrorCode::BackupChanged,
             |reserved| {
                 #[cfg(test)]
@@ -731,15 +820,15 @@ impl ConfigurationStore {
                 self.require_backup_revision(revision, Some(reserved))?;
                 Ok(SelectorPublication::Replace)
             },
-            || self.acknowledge_checkpoint(current),
+            |_, _| self.acknowledge_checkpoint(current),
         )
     }
 
-    fn fresh_database_matches(path: &Path, digest: [u8; 32]) -> Result<bool, Failure> {
+    fn fresh_snapshot_matches(path: &Path, digest: [u8; 32]) -> Result<bool, Failure> {
         Ok(filesystem::file_digest(path)? == Some(digest) && !filesystem::has_sidecars(path)?)
     }
 
-    fn discard_unselected_database(marker: &Path, id: &str, path: &Path, digest: [u8; 32]) {
+    fn discard_unselected_snapshot(marker: &Path, id: &str, path: &Path, digest: [u8; 32]) {
         // A sync error can follow publication. Retain ambiguous selections or
         // any file that no longer matches the exclusively published main file.
         let unselected = match filesystem::exists(marker) {
@@ -747,7 +836,7 @@ impl ConfigurationStore {
             Ok(true) => filesystem::small_file(marker).is_ok_and(|bytes| bytes != id.as_bytes()),
             Err(_) => false,
         };
-        if unselected && Self::fresh_database_matches(path, digest) == Ok(true) {
+        if unselected && Self::fresh_snapshot_matches(path, digest) == Ok(true) {
             let _ = fs::remove_file(path);
             let _ = filesystem::sync_directory(path.parent().unwrap());
         }
@@ -761,9 +850,13 @@ impl ConfigurationStore {
         &self,
         reservation: Option<&OsStr>,
     ) -> Result<BackupRevision, Failure> {
+        let primary_layout = self.layout()?;
+        let backup_layout = filesystem::backup_layout(self.root(), reservation, primary_layout)?;
         Ok(BackupRevision {
-            primary: filesystem::selection_fingerprint(self.root())?,
-            backup: filesystem::backup_fingerprint(self.root(), reservation)?,
+            primary_layout,
+            backup_layout,
+            primary: filesystem::selection_fingerprint_at(self.root(), primary_layout)?,
+            backup: filesystem::backup_fingerprint_at(self.root(), reservation, backup_layout)?,
         })
     }
 
@@ -782,17 +875,22 @@ impl ConfigurationStore {
         let filesystem::BackupSelection::Checkpoint(name) = &revision.backup.selection else {
             return Ok(());
         };
-        let path = self.root().join(BACKUPS).join(name);
+        let layout = revision.backup_layout;
+        let path = self.root().join(layout.backups()).join(name);
         let workspace = self.stage_backup_for_review(&path, revision)?;
-        let captured = workspace.path().join(BACKUPS).join(name);
+        let captured = workspace.path().join(layout.backups()).join(name);
         // Foreign owners and newer formats can still be readable with a journal or WAL.
         // SQLite may recover only this verified private copy, leaving the old family intact.
-        match database::with_snapshot(
-            &captured,
-            &self.configuration,
-            SnapshotRead::InspectionCopy,
-            |_, _| Ok(()),
-        ) {
+        let reviewed = match layout {
+            Layout::Legacy => database::with_snapshot(
+                &captured,
+                &self.configuration,
+                SnapshotRead::InspectionCopy,
+                |_, _| Ok(()),
+            ),
+            Layout::Native => native_snapshot::read(&captured, &self.configuration).map(drop),
+        };
+        match reviewed {
             Ok(_) => Ok(()),
             Err(error) if error.code == ErrorCode::InvalidStoredData => Ok(()),
             Err(error) => Err(error),
@@ -803,7 +901,7 @@ impl ConfigurationStore {
     /// This does not grant editing permission or replace any retained backup family.
     pub fn prepare_backup_rebuild(&self, expected_generation: &str) -> Result<String, Failure> {
         let _lease = self.lock()?;
-        self.backup_source(expected_generation, |_| ())?;
+        self.backup_source(expected_generation)?;
         let revision = self.backup_revision()?;
         #[cfg(test)]
         tests::phase(tests::Phase::ReconstructionAdmitted);
@@ -826,16 +924,17 @@ impl ConfigurationStore {
         }
         #[cfg(test)]
         tests::phase(tests::Phase::ReconstructionAdmitted);
-        let current = self.backup_source(expected_generation, |row| row.into_owned())?;
+        let current = self.backup_source(expected_generation)?;
         self.review_backup_for_rebuild(&revision)?;
         if let filesystem::BackupSelection::DamagedMarker(digest) = &revision.backup.selection {
-            let marker = self.root().join(ACTIVE_BACKUP);
+            let marker_name = revision.backup_layout.active_backup();
+            let marker = self.root().join(marker_name);
             let captured = filesystem::preserve_family(&marker, self.root())?;
             #[cfg(test)]
             tests::phase(tests::Phase::ReconstructionMarkerCaptured);
             // Preserve the exact damaged selector authorized by this token.
             filesystem::validate_captured_selector(
-                &captured.join(ACTIVE_BACKUP),
+                &captured.join(marker_name),
                 *digest,
                 ErrorCode::BackupChanged,
             )?;
@@ -851,7 +950,7 @@ impl ConfigurationStore {
     }
 
     pub(super) fn prepare_restore_locked(&self, payload: &[u8]) -> Result<String, Failure> {
-        let revision = filesystem::selection_fingerprint(self.root())?;
+        let revision = filesystem::selection_fingerprint_at(self.root(), self.layout()?)?;
         Ok(self.restore_token(payload, &revision))
     }
     fn restore_token(&self, payload: &[u8], revision: &filesystem::SelectionFingerprint) -> String {
@@ -868,17 +967,19 @@ impl ConfigurationStore {
     pub fn restore_snapshot(&self, payload: &[u8], token: &str) -> Result<Snapshot, Failure> {
         self.validate_payload_size(payload)?;
         let _lease = self.lock()?;
-        let revision = filesystem::selection_fingerprint(self.root())?;
+        let layout = self.layout()?;
+        let revision = filesystem::selection_fingerprint_at(self.root(), layout)?;
         if self.restore_token(payload, &revision) != token {
             return Err(Failure::new(ErrorCode::RestoreChanged));
         }
         let validate = || {
-            if filesystem::selection_fingerprint(self.root())? != revision {
+            if filesystem::selection_fingerprint_at(self.root(), layout)? != revision {
                 return Err(Failure::new(ErrorCode::RestoreChanged));
             }
             Ok(())
         };
         let generation = self.restore_payload_locked(
+            layout,
             payload,
             revision.selector_digest,
             ErrorCode::RestoreChanged,
@@ -888,98 +989,135 @@ impl ConfigurationStore {
     }
     fn restore_payload_locked(
         &self,
+        layout: Layout,
         payload: &[u8],
         selector_digest: Option<[u8; 32]>,
         changed: ErrorCode,
         validate: impl Fn() -> Result<(), Failure>,
     ) -> Result<String, Failure> {
-        let selector = self.root().join(ACTIVE_GENERATION);
+        let marker_name = layout.active_generation();
+        let selector = self.root().join(marker_name);
         #[cfg(test)]
         tests::phase(tests::Phase::RestoreAdmitted);
         if let Some(digest) = selector_digest {
             if !filesystem::exists(&selector)? {
                 return Err(Failure::new(changed));
             }
-            // Retained databases alone cannot recover the exact old selection,
+            // Retained snapshots alone cannot recover the exact old selection,
             // especially when its marker is malformed. Preserve it before any
             // new generation is prepared; capture failure must leave selection intact.
             let captured = filesystem::preserve_family(&selector, self.root())?;
             #[cfg(test)]
             tests::phase(tests::Phase::RestoreSelectorCaptured);
-            filesystem::validate_captured_selector(
-                &captured.join(ACTIVE_GENERATION),
-                digest,
-                changed,
-            )?;
+            filesystem::validate_captured_selector(&captured.join(marker_name), digest, changed)?;
         }
         let publication = if selector_digest.is_some() {
             SelectorPublication::Replace
         } else {
             SelectorPublication::Create
         };
-        self.publish_generation(payload, publication, changed, |_| validate())
+        self.publish_generation(layout, payload, None, publication, changed, |_| validate())
     }
 
     fn publish_generation(
         &self,
+        source_layout: Layout,
         payload: &[u8],
+        unchanged: Option<&VerifiedSnapshot>,
         publication: SelectorPublication,
         changed: ErrorCode,
-        validate: impl FnOnce(&OsStr) -> Result<(), Failure>,
+        validate: impl Fn(Option<&OsStr>) -> Result<(), Failure>,
     ) -> Result<String, Failure> {
-        let directory = self.root().join(GENERATIONS);
+        let layout = Layout::Native;
+        let directory = self.root().join(layout.generations());
+        let selector = self.root().join(layout.active_generation());
         filesystem::directory(&directory)?;
         let staging = tempfile::Builder::new()
             .prefix(filesystem::GENERATION_STAGE_PREFIX)
             .rand_bytes(filesystem::GENERATION_STAGE_RANDOM_LENGTH)
             .tempdir_in(&directory)?;
-        let named = tempfile::Builder::new()
-            .prefix(filesystem::GENERATION_STAGE_DATABASE_PREFIX)
-            .rand_bytes(filesystem::GENERATION_STAGE_RANDOM_LENGTH)
-            .make_in(staging.path(), filesystem::private_new_file)?;
-        let (file, temporary) = named.into_parts();
-        drop(file);
-        let generation = database::initialize(&temporary, &self.configuration, payload)?;
-        filesystem::sync_file(&temporary)?;
-        Self::publish_fresh_database(
+        let (temporary, generation) = match unchanged {
+            Some(row) => (
+                native_snapshot::stage_checkpoint(staging.path(), &self.configuration, row)?,
+                row.generation.clone(),
+            ),
+            None => native_snapshot::stage_new(staging.path(), &self.configuration, payload)?,
+        };
+        Self::publish_fresh_snapshot(
             temporary,
-            Some(staging),
             &directory,
-            &self.root().join(ACTIVE_GENERATION),
+            &selector,
+            layout,
             changed,
             |reserved| {
+                drop(staging);
                 #[cfg(test)]
                 tests::phase(tests::Phase::FreshGenerationStaged);
-                self.require_existing_owner()?;
-                validate(reserved)?;
-                Ok(publication)
+                if self.layout()? != source_layout {
+                    return Err(Failure::new(changed));
+                }
+                validate(Some(reserved))?;
+                if source_layout == Layout::Legacy {
+                    // A previously interrupted upgrade may have staged another
+                    // native selection. Its snapshot remains available for recovery.
+                    Ok(if filesystem::exists(&selector)? {
+                        SelectorPublication::Replace
+                    } else {
+                        SelectorPublication::Create
+                    })
+                } else {
+                    Ok(publication)
+                }
             },
-            || Ok(generation),
+            |candidate, digest| {
+                if source_layout == Layout::Legacy {
+                    #[cfg(test)]
+                    tests::phase(tests::Phase::BeforeNativeOwnerPublication);
+                    let marker = self.root().join(OWNER_MARKER);
+                    let owner = filesystem::staged_file(&marker, self.native_owner().as_bytes())?
+                        .into_temp_path();
+                    if self.layout()? != source_layout {
+                        return Err(Failure::new(changed));
+                    }
+                    validate(None)?;
+                    let selected = filesystem::read_selector(&selector, |id| {
+                        directory.join(layout.snapshot_filename(id))
+                    })?;
+                    if selected.as_deref() != Some(candidate)
+                        || !Self::fresh_snapshot_matches(candidate, digest)?
+                    {
+                        return Err(Failure::new(changed));
+                    }
+                    // Committing ownership selects the native namespace. Until
+                    // this rename, even a complete native snapshot is inactive.
+                    filesystem::atomic_replace(&owner, &marker)?;
+                }
+                Ok(generation)
+            },
         )
     }
 
-    /// Publish one privately prepared database. Check the caller's approval with the
+    /// Publish one privately prepared snapshot. Check the caller's approval with the
     /// reservation present, then verify the exact bytes immediately before selection.
-    fn publish_fresh_database<T>(
+    fn publish_fresh_snapshot<T>(
         temporary: tempfile::TempPath,
-        staging: Option<tempfile::TempDir>,
         directory: &Path,
         selector: &Path,
+        layout: Layout,
         changed: ErrorCode,
         validate: impl FnOnce(&OsStr) -> Result<SelectorPublication, Failure>,
-        readback: impl FnOnce() -> Result<T, Failure>,
+        readback: impl FnOnce(&Path, [u8; 32]) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
         let digest = filesystem::file_digest(&temporary)?.ok_or_else(|| Failure::new(changed))?;
         let id = Uuid::new_v4().to_string();
-        let filename = filesystem::snapshot_filename(&id);
+        let filename = layout.snapshot_filename(&id);
         let candidate = directory.join(&filename);
         let staged_selector = filesystem::staged_file(selector, id.as_bytes())?.into_temp_path();
         filesystem::persist_new(temporary, &candidate)?;
-        drop(staging);
         let result = (|| {
             filesystem::sync_directory(directory)?;
             let publication = validate(OsStr::new(&filename))?;
-            if !Self::fresh_database_matches(&candidate, digest)? {
+            if !Self::fresh_snapshot_matches(&candidate, digest)? {
                 return Err(Failure::new(changed));
             }
             match publication {
@@ -999,10 +1137,10 @@ impl ConfigurationStore {
                     filesystem::atomic_replace(&staged_selector, selector)?
                 }
             }
-            readback()
+            readback(&candidate, digest)
         })();
         if result.is_err() {
-            Self::discard_unselected_database(selector, &id, &candidate, digest);
+            Self::discard_unselected_snapshot(selector, &id, &candidate, digest);
         }
         result
     }
@@ -1018,6 +1156,7 @@ impl ConfigurationStore {
             })?;
         let payload = payload.ok_or_else(|| Failure::new(ErrorCode::BackupChanged))?;
         let generation = self.restore_payload_locked(
+            revision.primary_layout,
             &payload,
             revision.primary.selector_digest,
             ErrorCode::BackupChanged,

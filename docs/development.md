@@ -6,7 +6,8 @@ For installation and explicit writes, see the [overview](../README.md).
 ## Setup and checks
 
 Use the [pinned Rust toolchain](../rust-toolchain.toml) and a C compiler for
-bundled SQLite. Review [mise.toml](../mise.toml) before installing its tools.
+the bundled SQLite compatibility reader. Review [mise.toml](../mise.toml)
+before installing its tools.
 
 ```sh
 mise trust mise.toml

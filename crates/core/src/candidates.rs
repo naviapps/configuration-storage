@@ -3,26 +3,25 @@ use crate::{
     ConfigurationStore, ErrorCode, Failure, MAXIMUM_CANDIDATES_PER_PAGE, PreparedSnapshotRestore,
     Snapshot, SnapshotCandidate, SnapshotCandidatePage, SnapshotCandidateReference,
     SnapshotCandidateSource, SnapshotSummary, SnapshotSummaryPage, database,
-    filesystem::{
-        self, ACTIVE_BACKUP, ACTIVE_GENERATION, BACKUPS, GENERATIONS, LEGACY_BACKUP_FILE,
-        LEGACY_BACKUP_STEM,
-    },
+    filesystem::{self, LEGACY_BACKUP_FILE, LEGACY_BACKUP_STEM, Layout},
+    native_snapshot,
 };
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs};
 const BACKUP_PREFIX: &str = "backup:";
+const NATIVE_PREFIX: &str = "native:";
 
 impl SnapshotCandidateSource {
-    fn directory(self) -> &'static str {
+    fn directory(self, layout: Layout) -> &'static str {
         match self {
-            Self::Generation => GENERATIONS,
-            Self::Backup => BACKUPS,
+            Self::Generation => layout.generations(),
+            Self::Backup => layout.backups(),
         }
     }
 
-    fn selector(self) -> &'static str {
+    fn selector(self, layout: Layout) -> &'static str {
         match self {
-            Self::Generation => ACTIVE_GENERATION,
-            Self::Backup => ACTIVE_BACKUP,
+            Self::Generation => layout.active_generation(),
+            Self::Backup => layout.active_backup(),
         }
     }
 
@@ -33,58 +32,74 @@ impl SnapshotCandidateSource {
         }
     }
 
-    fn id(self, stem: &str) -> String {
-        [self.prefix(), stem].concat()
+    fn id(self, layout: Layout, stem: &str) -> String {
+        [layout_prefix(layout), self.prefix(), stem].concat()
     }
 
-    fn accepts(self, stem: &str) -> bool {
-        filesystem::canonical_uuid(stem) || (self == Self::Backup && stem == LEGACY_BACKUP_STEM)
+    fn accepts(self, layout: Layout, stem: &str) -> bool {
+        filesystem::canonical_uuid(stem)
+            || (layout == Layout::Legacy && self == Self::Backup && stem == LEGACY_BACKUP_STEM)
     }
 }
 
-fn parse_id(id: &str) -> Option<(SnapshotCandidateSource, &str)> {
+fn layout_prefix(layout: Layout) -> &'static str {
+    match layout {
+        Layout::Legacy => "",
+        Layout::Native => NATIVE_PREFIX,
+    }
+}
+
+fn parse_id(id: &str) -> Option<(Layout, SnapshotCandidateSource, &str)> {
+    let (layout, id) = match id.strip_prefix(NATIVE_PREFIX) {
+        Some(value) => (Layout::Native, value),
+        None => (Layout::Legacy, id),
+    };
     let (source, stem) = match id.strip_prefix(BACKUP_PREFIX) {
         Some(stem) => (SnapshotCandidateSource::Backup, stem),
         None => (SnapshotCandidateSource::Generation, id),
     };
-    source.accepts(stem).then_some((source, stem))
-}
-
-fn source_failure(path: &Path, expected: Option<[u8; 32]>, error: Failure) -> Failure {
-    if matches!(error.code, ErrorCode::IoFailure | ErrorCode::Busy) {
-        if matches!(filesystem::exists(path), Ok(false)) {
-            return Failure::new(ErrorCode::SnapshotCandidateMissing);
-        }
-        if error.code == ErrorCode::IoFailure
-            && let Some(expected) = expected
-            && filesystem::family_fingerprint(path).is_ok_and(|current| current != expected)
-        {
-            return Failure::new(ErrorCode::Busy);
-        }
-    }
-    error
+    source
+        .accepts(layout, stem)
+        .then_some((layout, source, stem))
 }
 
 impl ConfigurationStore {
     /// Selection is advisory for read-only candidates. A failed lookup must
     /// not prevent listing or reading independently verifiable data.
-    fn candidate_selection(&self, source: SnapshotCandidateSource) -> Option<String> {
-        self.read_candidate_selection(source).ok().flatten()
+    fn candidate_selection(
+        &self,
+        source: SnapshotCandidateSource,
+        layout: Layout,
+    ) -> Option<String> {
+        self.read_candidate_selection(source, layout).ok().flatten()
     }
 
     /// Only used for candidate metadata, never to authorize a write or restore.
     fn read_candidate_selection(
         &self,
         source: SnapshotCandidateSource,
+        store_layout: Layout,
     ) -> Result<Option<String>, Failure> {
-        let marker = self.root().join(source.selector());
-        let selected = filesystem::read_selector(&marker, |stem| source.id(stem))?;
-        if selected.is_none() && source == SnapshotCandidateSource::Backup {
-            let directory = self.root().join(BACKUPS);
-            if filesystem::exists(&directory.join(LEGACY_BACKUP_FILE))?
-                && filesystem::legacy_backup_only(&directory)?
-            {
-                return Ok(Some(source.id(LEGACY_BACKUP_STEM)));
+        let layout = match source {
+            SnapshotCandidateSource::Generation => store_layout,
+            SnapshotCandidateSource::Backup => {
+                filesystem::backup_layout(self.root(), None, store_layout)?
+            }
+        };
+        let marker = self.root().join(source.selector(layout));
+        let selected = filesystem::read_selector(&marker, |stem| source.id(layout, stem))?;
+        if selected.is_none()
+            && layout == Layout::Legacy
+            && source == SnapshotCandidateSource::Backup
+        {
+            let directory = self.root().join(source.directory(layout));
+            if filesystem::exists(&directory)? {
+                filesystem::existing_directory(&directory)?;
+                if filesystem::exists(&directory.join(LEGACY_BACKUP_FILE))?
+                    && filesystem::legacy_backup_only(&directory)?
+                {
+                    return Ok(Some(source.id(layout, LEGACY_BACKUP_STEM)));
+                }
             }
         }
         Ok(selected)
@@ -101,7 +116,7 @@ impl ConfigurationStore {
     ) -> Result<SnapshotCandidatePage, Failure> {
         if !(1..=MAXIMUM_CANDIDATES_PER_PAGE).contains(&limit)
             || after.is_some_and(|value| {
-                parse_id(value).is_none_or(|(cursor_source, _)| {
+                parse_id(value).is_none_or(|(_, cursor_source, _)| {
                     source.is_some_and(|requested| requested != cursor_source)
                 })
             })
@@ -109,6 +124,11 @@ impl ConfigurationStore {
             return Err(Failure::new(ErrorCode::InvalidConfiguration));
         }
         let _lease = self.lock()?;
+        let layout = self.layout()?;
+        let layouts: &[Layout] = match layout {
+            Layout::Legacy => &[Layout::Legacy],
+            Layout::Native => &[Layout::Legacy, Layout::Native],
+        };
         let mut ids = BTreeMap::<String, _>::new();
         let all_sources = [
             SnapshotCandidateSource::Generation,
@@ -119,36 +139,46 @@ impl ConfigurationStore {
         } else {
             &all_sources
         };
-        for &source in sources {
-            let directory = self.root().join(source.directory());
-            if !filesystem::exists(&directory)? {
-                continue;
-            }
-            filesystem::existing_directory(&directory)?;
-            for entry in fs::read_dir(&directory)? {
-                let entry = entry?;
-                let kind = entry.file_type()?;
-                if !kind.is_file() || kind.is_symlink() {
+        for &file_layout in layouts {
+            for &source in sources {
+                let directory = self.root().join(source.directory(file_layout));
+                if !filesystem::exists(&directory)? {
                     continue;
                 }
-                let name = entry.file_name();
-                let Some(stem) = name.to_str().and_then(filesystem::snapshot_stem) else {
-                    continue;
-                };
-                if !source.accepts(stem) {
-                    continue;
-                }
-                // Compare the complete wire ID without allocating for entries
-                // before the cursor or beyond the bounded result.
-                let key = || source.prefix().bytes().chain(stem.bytes());
-                if after.is_some_and(|cursor| key().le(cursor.bytes()))
-                    || (ids.len() > limit && key().ge(ids.last_key_value().unwrap().0.bytes()))
-                {
-                    continue;
-                }
-                ids.insert(source.id(stem), source);
-                if ids.len() > limit + 1 {
-                    ids.pop_last();
+                filesystem::existing_directory(&directory)?;
+                for entry in fs::read_dir(&directory)? {
+                    let entry = entry?;
+                    let kind = entry.file_type()?;
+                    if !kind.is_file() || kind.is_symlink() {
+                        continue;
+                    }
+                    let name = entry.file_name();
+                    let Some(stem) = name
+                        .to_str()
+                        .and_then(|name| file_layout.snapshot_stem(name))
+                    else {
+                        continue;
+                    };
+                    if !source.accepts(file_layout, stem) {
+                        continue;
+                    }
+                    // Compare the full ID without allocating for entries before
+                    // the cursor or beyond the bounded result.
+                    let key = || {
+                        layout_prefix(file_layout)
+                            .bytes()
+                            .chain(source.prefix().bytes())
+                            .chain(stem.bytes())
+                    };
+                    if after.is_some_and(|cursor| key().le(cursor.bytes()))
+                        || (ids.len() > limit && key().ge(ids.last_key_value().unwrap().0.bytes()))
+                    {
+                        continue;
+                    }
+                    ids.insert(source.id(file_layout, stem), source);
+                    if ids.len() > limit + 1 {
+                        ids.pop_last();
+                    }
                 }
             }
         }
@@ -166,7 +196,7 @@ impl ConfigurationStore {
                 SnapshotCandidateSource::Backup => &mut backups,
             };
             if selection.is_none() {
-                *selection = Some(self.candidate_selection(source));
+                *selection = Some(self.candidate_selection(source, layout));
             }
             candidates.push(SnapshotCandidateReference {
                 is_selected: selection
@@ -216,20 +246,22 @@ impl ConfigurationStore {
         })
     }
 
-    /// Reads immutable verified bytes from a private copy. Original main/journal/WAL/SHM
-    /// files are never opened by SQLite, changed or removed by this inspection.
+    /// Verifies native snapshots directly and inspects SQLite families in a private copy.
+    /// Original main/journal/WAL/SHM files are never opened by SQLite or modified.
     pub fn read_snapshot_candidate(&self, id: &str) -> Result<SnapshotCandidate, Failure> {
-        let (source, stem) =
+        let (file_layout, source, stem) =
             parse_id(id).ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
         let _lease = self.lock()?;
-        let (snapshot, modified_at) = self.read_candidate_locked(source, stem)?;
+        let layout = self.layout()?;
+        let (snapshot, modified_at) =
+            self.read_candidate_locked(layout, file_layout, source, stem)?;
         Ok(SnapshotCandidate {
             id: id.to_owned(),
             source,
             snapshot,
             modified_at,
             is_selected: self
-                .candidate_selection(source)
+                .candidate_selection(source, layout)
                 .as_ref()
                 .map(|selected| selected == id),
         })
@@ -246,10 +278,11 @@ impl ConfigurationStore {
         expected_generation: &str,
         expected_modified_at: f64,
     ) -> Result<PreparedSnapshotRestore, Failure> {
-        let (source, stem) =
+        let (file_layout, source, stem) =
             parse_id(id).ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
         let _lease = self.lock()?;
-        let (snapshot, modified_at) = self.read_candidate_locked(source, stem)?;
+        let (snapshot, modified_at) =
+            self.read_candidate_locked(self.layout()?, file_layout, source, stem)?;
         let payload = snapshot
             .payload
             .filter(|_| {
@@ -263,12 +296,16 @@ impl ConfigurationStore {
 
     fn read_candidate_locked(
         &self,
+        store_layout: Layout,
+        layout: Layout,
         source: SnapshotCandidateSource,
         stem: &str,
     ) -> Result<(Snapshot, f64), Failure> {
-        let directory = self.root().join(source.directory());
-        let path = directory.join(filesystem::snapshot_filename(stem));
-        let mut identity = None;
+        if store_layout == Layout::Legacy && layout == Layout::Native {
+            return Err(Failure::new(ErrorCode::SnapshotCandidateMissing));
+        }
+        let directory = self.root().join(source.directory(layout));
+        let path = directory.join(layout.snapshot_filename(stem));
         let result = (|| {
             if !filesystem::exists(&directory)? {
                 return Err(Failure::new(ErrorCode::SnapshotCandidateMissing));
@@ -277,64 +314,27 @@ impl ConfigurationStore {
             if !filesystem::exists(&path)? {
                 return Err(Failure::new(ErrorCode::SnapshotCandidateMissing));
             }
-            filesystem::check_raw_family_size(&path)?;
-            let workspace = tempfile::Builder::new()
-                .prefix("configuration-inspection-")
-                .tempdir()?;
-            let metadata = filesystem::copy_family_into(&path, workspace.path(), false)?
-                .ok_or_else(|| Failure::new(ErrorCode::SnapshotCandidateMissing))?;
-            let staged = workspace.path().join(path.file_name().unwrap());
-            let expected = filesystem::family_fingerprint(&staged)?;
-            identity = Some(expected);
-            let modified_at = filesystem::modification_time(&metadata)?;
-            let snapshot = database::read_snapshot(
-                &staged,
-                &self.configuration,
-                database::SnapshotRead::InspectionCopy,
-            );
-            // Bind the result to the bytes captured before SQLite could recover the copy.
-            filesystem::require_family_revision(&path, expected)?;
-            Ok((snapshot?, modified_at))
+            let (snapshot, metadata) = match layout {
+                Layout::Legacy => {
+                    filesystem::check_raw_family_size(&path)?;
+                    database::read_captured(&path, &self.configuration, None)?
+                }
+                Layout::Native => native_snapshot::read_with_metadata(&path, &self.configuration)?,
+            };
+            Ok((
+                snapshot.into_snapshot(),
+                filesystem::modification_time(&metadata)?,
+            ))
         })();
-        result.map_err(|error| source_failure(&path, identity, error))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn disappearance_and_changed_source_are_distinct_from_genuine_io_failure() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("candidate.sqlite");
-        fs::write(&path, b"before").unwrap();
-        let expected = filesystem::family_fingerprint(&path).unwrap();
-        assert_eq!(
-            source_failure(&path, Some(expected), Failure::new(ErrorCode::IoFailure)).code,
-            ErrorCode::IoFailure
-        );
-        fs::write(&path, b"after").unwrap();
-        assert_eq!(
-            source_failure(&path, Some(expected), Failure::new(ErrorCode::IoFailure)).code,
-            ErrorCode::Busy
-        );
-        assert_eq!(
-            source_failure(&path, Some(expected), Failure::new(ErrorCode::Busy)).code,
-            ErrorCode::Busy
-        );
-        fs::remove_file(&path).unwrap();
-        assert_eq!(
-            source_failure(&path, Some(expected), Failure::new(ErrorCode::Busy)).code,
-            ErrorCode::SnapshotCandidateMissing
-        );
-        assert_eq!(
-            source_failure(
-                &path,
-                Some(expected),
-                Failure::new(ErrorCode::OwnerMismatch)
-            )
-            .code,
-            ErrorCode::OwnerMismatch
-        );
+        result.map_err(|error: Failure| {
+            if matches!(
+                error.code,
+                ErrorCode::IoFailure | ErrorCode::Busy | ErrorCode::InvalidStoredData
+            ) && matches!(filesystem::exists(&path), Ok(false))
+            {
+                return Failure::new(ErrorCode::SnapshotCandidateMissing);
+            }
+            error
+        })
     }
 }

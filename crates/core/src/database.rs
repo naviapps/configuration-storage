@@ -1,5 +1,5 @@
 use crate::{
-    Configuration, ErrorCode, Failure, Snapshot,
+    Configuration, ErrorCode, Failure,
     snapshot::{VerifiedSnapshot, editing_generation, payload_digest},
 };
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params, types::ValueRef};
@@ -54,6 +54,7 @@ pub(crate) fn open(path: &Path, write: bool) -> Result<Connection, Failure> {
     Ok(connection)
 }
 /// Initializes a file exclusively reserved by the caller, without creating a missing path.
+#[cfg(test)]
 pub(crate) fn initialize(
     path: &Path,
     configuration: &Configuration,
@@ -100,33 +101,7 @@ fn initialize_database<T>(
     Ok(result)
 }
 
-pub(crate) fn update(
-    path: &Path,
-    configuration: &Configuration,
-    expected_generation: Option<&str>,
-    payload: &[u8],
-) -> Result<String, Failure> {
-    let mut connection = open(path, true)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let unchanged = read(
-        &transaction,
-        configuration,
-        |bytes, checksum| verify_checksum(bytes, checksum).then_some(()),
-        |row, ()| {
-            if Some(row.generation.as_str()) != expected_generation {
-                return Err(Failure::new(ErrorCode::Conflict));
-            }
-            Ok((row.payload == payload).then_some(row.generation))
-        },
-    )?;
-    if let Some(generation) = unchanged {
-        return Ok(generation);
-    }
-    let generation = write(&transaction, configuration, payload)?;
-    transaction.commit()?;
-    Ok(generation)
-}
-
+#[cfg(test)]
 fn write(
     transaction: &Transaction<'_>,
     configuration: &Configuration,
@@ -162,6 +137,7 @@ fn write_row(
 }
 
 /// Check the stored envelope inside the write transaction before acknowledging it.
+#[cfg(test)]
 pub(crate) fn accepted_write(
     transaction: &Transaction<'_>,
     configuration: &Configuration,
@@ -262,19 +238,40 @@ fn verify_checksum(payload: &[u8], checksum: &str) -> bool {
 }
 
 pub(crate) enum SnapshotRead<'a> {
-    Live,
     VerifiedReadOnly,
     CheckpointOf(&'a VerifiedSnapshot),
     /// Only for a disposable copy: opening SQLite may consume its copied sidecars.
     InspectionCopy,
 }
 
-pub(crate) fn read_snapshot(
+/// Read the old format without letting SQLite touch the original journal or WAL.
+pub(crate) fn read_captured(
     path: &Path,
     configuration: &Configuration,
-    mode: SnapshotRead<'_>,
-) -> Result<Snapshot, Failure> {
-    with_snapshot(path, configuration, mode, |row, _| Ok(row.into_snapshot()))
+    expected_revision: Option<[u8; 32]>,
+) -> Result<(VerifiedSnapshot, std::fs::Metadata), Failure> {
+    use crate::filesystem;
+
+    let workspace = tempfile::Builder::new()
+        .prefix("configuration-legacy-")
+        .tempdir()?;
+    let metadata = filesystem::copy_family_into(path, workspace.path(), false)?
+        .ok_or_else(|| Failure::new(ErrorCode::InvalidStoredData))?;
+    let captured = workspace.path().join(path.file_name().unwrap());
+    let revision = filesystem::family_fingerprint(&captured)?;
+    if expected_revision.is_some_and(|expected| expected != revision) {
+        return Err(Failure::new(ErrorCode::Busy));
+    }
+    let result = with_snapshot(
+        &captured,
+        configuration,
+        SnapshotRead::InspectionCopy,
+        |row, _| Ok(row.into_owned()),
+    );
+    // Compare the original with the bytes actually copied, including sidecars. The
+    // private SQLite recovery may already have changed the copy at this point.
+    filesystem::require_family_revision(path, revision)?;
+    Ok((result?, metadata))
 }
 
 /// Project verified bytes while SQLite still owns them.
@@ -284,16 +281,11 @@ pub(crate) fn with_snapshot<T>(
     mode: SnapshotRead<'_>,
     project: impl FnOnce(VerifiedSnapshot<&[u8]>, bool) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let mut connection = open(
-        path,
-        matches!(mode, SnapshotRead::Live | SnapshotRead::InspectionCopy),
-    )?;
+    let mut connection = open(path, matches!(mode, SnapshotRead::InspectionCopy))?;
     let transaction = connection.transaction()?;
-    if !matches!(mode, SnapshotRead::Live) {
-        let status: String = transaction.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        if status != "ok" {
-            return Err(Failure::new(ErrorCode::InvalidStoredData));
-        }
+    let status: String = transaction.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if status != "ok" {
+        return Err(Failure::new(ErrorCode::InvalidStoredData));
     }
     let result = read(
         &transaction,

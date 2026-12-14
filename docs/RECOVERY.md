@@ -35,12 +35,13 @@ Prepare and validate again before retrying. Preparation leaves the checkpoint
 and host editing baseline unchanged.
 Library upgrades can invalidate outstanding review tokens.
 
-Creating a checkpoint writes a clean SQLite database from the verified source
-row. It retains the exact payload and editing generation and omits unused pages.
+Creating a native checkpoint writes the verified payload and its editing generation
+to a fresh record before publication. A healthy native checkpoint can be atomically
+replaced in place. A checkpoint already equal to the primary needs no write.
 
 The backup's own token authorizes restoration. Reading a backup verifies a
-private copy and rechecks the current raw selection, including its marker
-and SQLite family, before returning a token bound to both. This can succeed
+private copy and rechecks the exact primary and backup selections before
+returning a token bound to both. This can succeed
 even when the selected primary is damaged. After the host validates the held
 payload, restoring rechecks both identities under the root lock. A replaced
 backup or newer primary write reports `BackupChanged`. Read and validate again
@@ -52,8 +53,8 @@ as signed fractional Unix seconds in `modified_at`, including dates before 1970.
 
 ### Retained data
 
-Restore selects a fresh database and write generation while retaining every previous
-generation file. Older writer baselines remain stale. Raw SQLite families are preserved
+Restore selects a fresh snapshot and write generation while retaining every previous
+generation file. Older writer baselines remain stale. Raw file families are preserved
 before automatic recovery where necessary; an error's `recovery_directory` identifies raw
 evidence, not a verified logical backup. A corrupt, foreign, missing selected or newer-format
 store must not be replaced by a seed or an empty snapshot.
@@ -62,19 +63,19 @@ retained data and publishes the first selector without replacing an existing ent
 A competing initialization reports `Conflict`. Retained data without a valid
 selection reports `InvalidStoredData` and requires an explicit recovery decision.
 An interrupted write can leave private `.generation-*` staging directories in
-`Generations`. A first-save retry can proceed past empty staging directories or
-one temporary SQLite family per directory with the reserved names. The original
+`GenerationsV2`. A first-save retry can proceed past empty staging directories or
+one temporary file per directory with the reserved names. The original
 staging bytes stay in place and can be copied for manual inspection. Unexpected
-entries or a published UUID database with no selector still require explicit recovery.
-Before explicit restoration replaces an existing `active-generation`, Rust retains
+entries or a published snapshot with no selector still require explicit recovery.
+Before explicit restoration replaces an existing selection, Rust retains
 its exact raw selector family, including malformed, non-text or oversized bytes.
 The retained selector must match the selector bound to the caller's restore
 token. A failed capture prevents publication and preserves the primary selection
-and databases.
-Rust prepares the replacement database privately, then verifies the fresh generation
+and retained files.
+Rust prepares the replacement snapshot privately, then verifies the fresh generation
 before selecting it. If a competing write changes that file or adds a sidecar,
 restoration stops and retains the competing files for inspection. Failed restoration
-only removes a fresh database whose staged bytes still match and whose sidecars
+only removes a fresh file whose staged bytes still match and whose sidecars
 are absent, provided the selector cannot refer to it.
 Raw captures use private new files and leave the source bytes and permissions unchanged,
 including when the source is read-only.
@@ -98,49 +99,63 @@ Preparation and publication require the same verified primary generation. The to
 also binds the raw primary selection and backup selector/family. Changes require a
 fresh review (`BackupChanged` for a stale review, including a newer primary write).
 Preparation rejects a mismatched primary generation with `Conflict`. Rust checks
-the selected checkpoint's owner and format in a private copy of the reviewed
-database, journal, WAL and SHM. A readable foreign owner or unsupported format
+the selected checkpoint's owner and format in a private copy of the reviewed files,
+including the SQLite journal, WAL and SHM for an old checkpoint.
+A readable foreign owner or unsupported format
 prevents both preparation and publication.
 The host owns whether reconstruction is appropriate and how to report its failure.
 
-Reconstruction publishes a verified, synced `Backups/<UUID>.sqlite` and atomically
-selects it through `active-backup`. Rust rechecks the reviewed revision after syncing
-the fresh database and staged selector, then attempts to publish the selector.
-It retains the previous database and all sidecars
+In a native store reconstruction publishes a verified, synced
+`BackupsV2/<UUID>.snapshot` and atomically selects it through `active-backup-v2`.
+Rust rechecks the reviewed revision after syncing the fresh file and staged
+selector, then attempts to publish the selector. It retains the previous file
+and all sidecars
 without opening them for recovery, moving them, or deleting them. Rust verifies
 that its retained copy of a malformed selector matches the selector reviewed for
 reconstruction before replacing it. A missing selector with retained versioned
 checkpoints never adopts an arbitrary old file. Existing fixed-name
-`Backups/snapshot.sqlite` checkpoints remain readable when no versioned selection is
-present. Update all writers before using the versioned backup selector, which
-older SDK revisions do not understand. Ordinary `.DS_Store`, `desktop.ini`
+`Backups/snapshot.sqlite` checkpoints remain readable under the legacy selection rules.
+Ordinary `.DS_Store`, `desktop.ini`
 and `Thumbs.db` files leave the legacy selection and its review tokens intact.
 Other unexpected entries still prevent adopting
 the fixed-name checkpoint without a selector. Reconstruction retains the original
-family and desktop metadata. The SQLite envelope is unchanged. Ordinary updates
-replace only a verified healthy selected checkpoint and do not accumulate historical
-healthy copies; unchanged updates remain no-ops.
+family and desktop metadata.
 
 ## Errors and compatibility
 
 The SDK returns a `Failure` with an `ErrorCode` and an optional
 `recovery_directory` path. Error messages contain the code and the host owns
 localized explanations. `UnsupportedFormatVersion` identifies an unsupported
-stored SQLite format.
+store or snapshot format.
 
 `StoreMissing` is reserved for a root absent during existing-only admission.
 It does not represent missing selected data, missing ownership or a missing lock.
-Opening an existing store leaves SQLite unopened, so corruption remains visible to the
-same load and explicit recovery operations as a regular store handle.
+Opening an existing store leaves snapshot validation to load and explicit recovery.
 
-The SQLite schema and `user_version` remain 1, and the stored `generation` column remains
-a write UUID. API generation strings are derived without rewriting stored data. Existing
-stores, opaque payloads, retained generation files and logical backups require no migration
-or rewrite.
+### Storage upgrade
+
+New stores write `GenerationsV2/<UUID>.snapshot` and select it through
+`active-generation-v2`. Subsequent saves atomically replace that verified file
+with the same selector. The native record contains the owner identity, write nonce,
+length and SHA-256 that binds the record to its opaque payload.
+
+The first accepted save or approved restore upgrades a legacy SQLite primary under
+the same `store.lock`. Rust writes and verifies a native snapshot and its selector
+before atomically updating `store-owner` to the native format. The versioned
+owner marker determines which selection is authoritative. An interruption before
+that change leaves the legacy selection authoritative. An interruption after
+it leaves the verified native selection in charge. A stale older writer cannot
+select a native file. Keep older application versions closed during upgrade.
+
+Opening a legacy store and loading its payload uses the legacy selection.
+SQLite recovers a privately verified copy, leaving its original file and sidecars
+in place. Legacy checkpoints can still be reviewed and restored. Once a native
+checkpoint is selected, losing that selector requires explicit recovery.
+Retained files in both formats remain available through candidate inspection.
 
 ## Raw recovery limits
 
-Raw SQLite families and selector fingerprints are limited to 256 MiB per check.
+Raw snapshot families and selector fingerprints are limited to 256 MiB per check.
 With no usable backup selector, reconstruction binds the selector and only the
 managed database names and their sidecars: up to 1,024 members within the same
 byte budget. Unrelated entries are left untouched. The check never authorizes a
@@ -160,7 +175,7 @@ A missing directory contributes no entries.
 Restoring selects a new managed file and retains the previous file. Ordinary saves
 update the selected file; this is not a history of every save. A lost or malformed
 selector never authorizes adopting an arbitrary retained file. The host can instead
-inspect owned generation and backup files without depending on the private SQLite layout:
+inspect owned generation and backup files without depending on the disk layout:
 
 ```rust
 let page = store.list_snapshot_candidates(64, None, None)?;
@@ -194,7 +209,9 @@ store can open it read-only and must still acquire the same exclusive lock.
 This does not recreate or modify the lock file or grant permission to write
 the store. Contention reports `Busy`, and an unsupported lock fails the operation.
 
-Reading copies the SQLite main/journal/WAL/SHM family into private temporary files.
+Native candidates verify the record and read its modification time from the same
+open file. A legacy read copies the SQLite main/journal/WAL/SHM family into
+private temporary files.
 SQLite can recover the disposable copy; it never opens or changes the original
 family during inspection. Rust checks the 256 MiB raw-family limit before staging
 and while copying. The private copy is fingerprinted before SQLite opens it and
@@ -204,7 +221,7 @@ unsupported formats remain separate errors. `SnapshotCandidateMissing` denotes a
 `RawRecoveryLimitExceeded` denotes an excessive raw inspection family. Listing one
 bad file never validates it or prevents inspecting other managed candidates.
 Rollback journal footers naming a super-journal are refused before SQLite opens
-either the managed database or an inspection copy, including malformed references.
+a legacy snapshot, including malformed references.
 The store uses single-database transactions; these references can name attached
 files outside the managed family. Live operations preserve the raw journal evidence. See the
 [SQLite rollback-journal format](https://www.sqlite.org/fileformat2.html#the_rollback_journal).

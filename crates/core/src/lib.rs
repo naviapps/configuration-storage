@@ -2,6 +2,7 @@
 mod candidates;
 mod database;
 mod filesystem;
+mod native_snapshot;
 mod recovery;
 mod snapshot;
 pub use recovery::{
@@ -48,7 +49,7 @@ pub enum ErrorCode {
     StoreMissing,
     OwnerMismatch,
     InvalidStoredData,
-    /// The stored SQLite format version is unsupported.
+    /// The stored snapshot format or container version is unsupported.
     UnsupportedFormatVersion,
     Conflict,
     Busy,

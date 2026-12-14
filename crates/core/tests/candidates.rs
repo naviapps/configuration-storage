@@ -1,8 +1,10 @@
+#[path = "fixtures/legacy.rs"]
+mod legacy;
+
 use configuration_storage::{
     Configuration, ConfigurationStore, ErrorCode, MAXIMUM_CANDIDATES_PER_PAGE,
-    MAXIMUM_RAW_RECOVERY_BYTES,
+    MAXIMUM_RAW_RECOVERY_BYTES, Snapshot,
 };
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
@@ -11,19 +13,59 @@ use std::{
 };
 use uuid::Uuid;
 
-fn store(root: &Path) -> ConfigurationStore {
-    ConfigurationStore::open(Configuration {
+const OWNER: &str = "candidate.tests";
+
+fn configuration(root: &Path) -> Configuration {
+    Configuration {
         directory: root.to_path_buf(),
-        owner: "candidate.tests".into(),
+        owner: OWNER.into(),
         maximum_payload_bytes: 4096,
-    })
-    .unwrap()
+    }
 }
+
+fn store(root: &Path) -> ConfigurationStore {
+    ConfigurationStore::open(configuration(root)).unwrap()
+}
+
+fn uninitialized_legacy(root: &Path) -> ConfigurationStore {
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("store-owner"), OWNER).unwrap();
+    fs::write(root.join("store.lock"), []).unwrap();
+    ConfigurationStore::open_existing(configuration(root)).unwrap()
+}
+
+fn legacy_fixture(root: &Path, payload: &[u8]) -> (ConfigurationStore, String, Snapshot) {
+    let store = uninitialized_legacy(root);
+    let id = Uuid::new_v4().to_string();
+    fs::create_dir(root.join("Generations")).unwrap();
+    legacy::create(
+        &path(root, &id),
+        OWNER,
+        &Uuid::new_v4().to_string(),
+        payload,
+    )
+    .close()
+    .unwrap();
+    fs::write(root.join("active-generation"), &id).unwrap();
+    let saved = store.load().unwrap();
+    assert_eq!(saved.payload.as_deref(), Some(payload));
+    (store, id, saved)
+}
+
 fn selected(root: &Path) -> String {
-    fs::read_to_string(root.join("active-generation")).unwrap()
+    let stem = fs::read_to_string(root.join("active-generation-v2")).unwrap();
+    format!("native:{stem}")
 }
+
 fn path(root: &Path, id: &str) -> PathBuf {
-    root.join("Generations").join(format!("{id}.sqlite"))
+    match id.strip_prefix("native:") {
+        Some(stem) => root.join("GenerationsV2").join(format!("{stem}.snapshot")),
+        None => root.join("Generations").join(format!("{id}.sqlite")),
+    }
+}
+
+fn native_backup_path(root: &Path, stem: &str) -> PathBuf {
+    root.join("BackupsV2").join(format!("{stem}.snapshot"))
 }
 fn family(file: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     ["", "-journal", "-wal", "-shm"]
@@ -71,9 +113,7 @@ fn rollback_journal(file: &Path, super_name: Option<&str>) -> Vec<u8> {
 #[test]
 fn copied_standalone_rollback_recovery_preserves_the_original_journal() {
     let root = tempfile::tempdir().unwrap();
-    let writer = store(root.path());
-    let saved = writer.save(None, b"accepted original").unwrap();
-    let id = selected(root.path());
+    let (writer, id, saved) = legacy_fixture(root.path(), b"accepted original");
     let file = path(root.path(), &id);
     let journal = file.with_file_name(format!("{id}.sqlite-journal"));
     fs::write(journal, rollback_journal(&file, None)).unwrap();
@@ -86,9 +126,7 @@ fn copied_standalone_rollback_recovery_preserves_the_original_journal() {
 fn live_and_copied_super_journal_references_are_refused_without_changing_evidence() {
     let root = tempfile::tempdir().unwrap();
     let store_root = root.path().join("store");
-    let writer = store(&store_root);
-    let saved = writer.save(None, b"accepted original").unwrap();
-    let id = selected(&store_root);
+    let (writer, id, saved) = legacy_fixture(&store_root, b"accepted original");
     let file = path(&store_root, &id).canonicalize().unwrap();
     let external = root.path().join("attached-mj0000009aa");
     let journal = file.with_file_name(format!("{id}.sqlite-journal"));
@@ -146,7 +184,7 @@ fn empty_inspection_does_not_initialize_or_select_data() {
         ErrorCode::SnapshotCandidateMissing
     );
     assert!(writer.load().unwrap().payload.is_none());
-    assert!(!root.path().join("Generations").exists());
+    assert!(!root.path().join("GenerationsV2").exists());
     assert!(!root.path().join("Recovery").exists());
 }
 
@@ -159,7 +197,7 @@ fn summary_pages_advance_past_unreadable_and_rejected_candidates() {
     let saved = writer.save(None, b"application data").unwrap();
     let stored_id = selected(root.path());
     let stored_family = family(&path(root.path(), &stored_id));
-    let unreadable_id = "00000000-0000-0000-0000-000000000000";
+    let unreadable_id = "native:00000000-0000-0000-0000-000000000000";
     let unreadable_path = path(root.path(), unreadable_id);
     fs::write(&unreadable_path, b"damaged database").unwrap();
 
@@ -364,7 +402,7 @@ fn missing_malformed_and_oversized_selectors_remain_unknown_without_adoption() {
         let saved = writer.save(None, b"accepted data").unwrap();
         let id = selected(root.path());
         let original = family(&path(root.path(), &id));
-        let selector = root.path().join("active-generation");
+        let selector = root.path().join("active-generation-v2");
         if let Some(bytes) = &marker {
             fs::write(&selector, bytes).unwrap();
         } else {
@@ -389,7 +427,7 @@ fn missing_malformed_and_oversized_selectors_remain_unknown_without_adoption() {
 #[test]
 fn pagination_is_bounded_ordered_and_includes_only_regular_canonical_files() {
     let root = tempfile::tempdir().unwrap();
-    let writer = store(root.path());
+    let writer = uninitialized_legacy(root.path());
     fs::create_dir(root.path().join("Generations")).unwrap();
     let backups = root.path().join("Backups");
     fs::create_dir(&backups).unwrap();
@@ -469,6 +507,9 @@ fn invalid_ids_limits_and_missing_files_never_escape_the_managed_directory() {
         "/tmp/other",
         "00000000-0000-0000-0000-000000000000.sqlite",
         "A0000000-0000-0000-0000-000000000000",
+        "native:backup:snapshot",
+        "native:../../other",
+        "backup:native:00000000-0000-0000-0000-000000000000",
     ] {
         assert_eq!(
             writer.read_snapshot_candidate(id).unwrap_err().code,
@@ -505,9 +546,8 @@ fn invalid_ids_limits_and_missing_files_never_escape_the_managed_directory() {
 #[test]
 fn corrupt_foreign_and_future_candidates_do_not_poison_other_references() {
     let root = tempfile::tempdir().unwrap();
-    let writer = store(root.path());
-    let saved = writer.save(None, b"accepted").unwrap();
-    let active = path(root.path(), &selected(root.path()));
+    let (writer, id, saved) = legacy_fixture(root.path(), b"accepted");
+    let active = path(root.path(), &id);
     for (kind, expected) in [
         ("corrupt", ErrorCode::InvalidStoredData),
         ("foreign", ErrorCode::OwnerMismatch),
@@ -549,21 +589,19 @@ fn corrupt_foreign_and_future_candidates_do_not_poison_other_references() {
 #[test]
 fn inspection_reads_committed_wal_without_touching_any_original_family_member() {
     let root = tempfile::tempdir().unwrap();
-    let writer = store(root.path());
-    writer.save(None, b"old").unwrap();
-    let id = selected(root.path());
+    let (writer, id, _) = legacy_fixture(root.path(), b"old");
     let file = path(root.path(), &id);
     let db = rusqlite::Connection::open(&file).unwrap();
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
         .unwrap();
     let payload = b"committed WAL payload";
-    let checksum: String = Sha256::digest(payload)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
     db.execute(
         "UPDATE store_state SET payload=?1,digest=?2,generation=?3",
-        rusqlite::params![payload, checksum, Uuid::new_v4().to_string()],
+        rusqlite::params![
+            payload,
+            legacy::checksum(payload),
+            Uuid::new_v4().to_string()
+        ],
     )
     .unwrap();
     let original = family(&file);
@@ -586,9 +624,7 @@ fn oversized_raw_main_or_combined_family_is_rejected_before_materialization() {
         (false, MAXIMUM_RAW_RECOVERY_BYTES),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let writer = store(root.path());
-        writer.save(None, b"accepted").unwrap();
-        let id = selected(root.path());
+        let (writer, id, _) = legacy_fixture(root.path(), b"accepted");
         let file = path(root.path(), &id);
         let original = fs::read(&file).unwrap();
         let target = if oversized_main {
@@ -626,7 +662,10 @@ fn oversized_raw_main_or_combined_family_is_rejected_before_materialization() {
             assert_eq!(sentinel, [42]);
             assert_eq!(fs::read(&file).unwrap(), original);
         }
-        assert_eq!(selected(root.path()), id);
+        assert_eq!(
+            fs::read_to_string(root.path().join("active-generation")).unwrap(),
+            id
+        );
         assert!(!root.path().join("Recovery").exists());
     }
 }
@@ -692,7 +731,7 @@ fn read_only_existing_lock_keeps_managed_inspection_available_and_exclusive() {
         .save(older.generation.as_deref(), b"current fixture")
         .unwrap();
     let active = selected(root.path());
-    let checkpoint = fs::read_to_string(root.path().join("active-backup")).unwrap();
+    let checkpoint = fs::read_to_string(root.path().join("active-backup-v2")).unwrap();
     drop(writer);
 
     let lock_path = root.path().join("store.lock");
@@ -724,19 +763,14 @@ fn read_only_existing_lock_keeps_managed_inspection_available_and_exclusive() {
     let markers = [
         "store.lock",
         "store-owner",
-        "active-generation",
-        "active-backup",
+        "active-generation-v2",
+        "active-backup-v2",
     ];
     let before = markers.map(identity);
     assert_eq!(before[0].3, 0o400);
     let database_families = || {
         let mut files = family(&path(root.path(), &active));
-        files.extend(family(
-            &root
-                .path()
-                .join("Backups")
-                .join(format!("{checkpoint}.sqlite")),
-        ));
+        files.extend(family(&native_backup_path(root.path(), &checkpoint)));
         files
     };
     let original_families = database_families();
@@ -746,7 +780,7 @@ fn read_only_existing_lock_keeps_managed_inspection_available_and_exclusive() {
         ConfigurationStore::open_existing(configuration.clone()).unwrap_or_else(|error| {
             panic!("A readable existing lock must allow existing-store admission: {error:?}")
         });
-    let checkpoint_id = format!("backup:{checkpoint}");
+    let checkpoint_id = format!("native:backup:{checkpoint}");
     for (source, id, expected) in [
         (Generation, active.as_str(), &saved),
         (Backup, checkpoint_id.as_str(), &backup.snapshot),
@@ -800,7 +834,7 @@ fn candidate_links_are_omitted_and_rejected_without_following_their_target() {
     let id = selected(root.path());
     let file = path(root.path(), &id);
     let bytes = fs::read(&file).unwrap();
-    let linked = Uuid::new_v4().to_string();
+    let linked = format!("native:{}", Uuid::new_v4());
     std::os::unix::fs::symlink(&file, path(root.path(), &linked)).unwrap();
     assert!(
         !writer
@@ -825,27 +859,22 @@ fn retained_backup_can_restore_when_primary_and_selected_backup_are_damaged() {
     let writer = store(root.path());
     let a = writer.save(None, b"retained A").unwrap();
     checkpoint(&writer, a.generation.as_deref().unwrap()).unwrap();
-    let marker = root.path().join("active-backup");
+    let marker = root.path().join("active-backup-v2");
     let old_stem = fs::read_to_string(&marker).unwrap();
-    let old_backup = root
-        .path()
-        .join("Backups")
-        .join(format!("{old_stem}.sqlite"));
+    let old_backup = native_backup_path(root.path(), &old_stem);
     let b = writer.save(a.generation.as_deref(), b"current B").unwrap();
     let generation = b.generation.as_deref().unwrap();
     let review = writer.prepare_backup_rebuild(generation).unwrap();
     writer.rebuild_backup(generation, &review).unwrap();
     let new_stem = fs::read_to_string(&marker).unwrap();
     assert_ne!(new_stem, old_stem);
-    let damaged_backup = root
-        .path()
-        .join("Backups")
-        .join(format!("{new_stem}.sqlite"));
+    let damaged_backup = native_backup_path(root.path(), &new_stem);
     let damaged_primary = path(root.path(), &selected(root.path()));
     fs::write(&damaged_backup, b"damaged backup").unwrap();
     fs::write(&damaged_primary, b"damaged primary").unwrap();
     // A duplicate UUID across managed locations must not alias either file.
-    fs::copy(&damaged_primary, path(root.path(), &old_stem)).unwrap();
+    let duplicate_generation = format!("native:{old_stem}");
+    fs::copy(&damaged_primary, path(root.path(), &duplicate_generation)).unwrap();
     let original = family(&old_backup);
     assert!(writer.read_backup().is_err());
 
@@ -866,7 +895,7 @@ fn retained_backup_can_restore_when_primary_and_selected_backup_are_damaged() {
     assert!(
         candidates
             .iter()
-            .any(|c| c.id == old_stem && c.source == Generation)
+            .any(|c| c.id == duplicate_generation && c.source == Generation)
     );
     let old = candidates
         .iter()
@@ -899,20 +928,28 @@ fn fixed_name_backup_remains_inspectable_after_rebuild_and_selector_damage() {
     use configuration_storage::SnapshotCandidateSource::Backup;
 
     let root = tempfile::tempdir().unwrap();
-    let writer = store(root.path());
-    let saved = writer.save(None, b"legacy bytes").unwrap();
-    let generation = saved.generation.as_deref().unwrap();
-    checkpoint(&writer, generation).unwrap();
-    let marker = root.path().join("active-backup");
+    let (writer, id, saved) = legacy_fixture(root.path(), b"legacy bytes");
+    let marker = root.path().join("active-backup-v2");
     let directory = root.path().join("Backups");
-    let original_id = fs::read_to_string(&marker).unwrap();
+    fs::create_dir(&directory).unwrap();
     let legacy = directory.join("snapshot.sqlite");
-    fs::rename(directory.join(format!("{original_id}.sqlite")), &legacy).unwrap();
-    fs::remove_file(&marker).unwrap();
+    fs::copy(path(root.path(), &id), &legacy).unwrap();
     let original = family(&legacy);
     let page = writer.list_snapshot_candidates(64, None, None).unwrap();
     let reference = page.candidates.iter().find(|c| c.source == Backup).unwrap();
     assert_eq!(reference.is_selected, Some(true));
+    let primary = writer
+        .save(saved.generation.as_deref(), b"native bytes")
+        .unwrap();
+    assert_eq!(writer.read_backup().unwrap().snapshot, saved);
+    assert_eq!(
+        writer
+            .read_snapshot_candidate(&reference.id)
+            .unwrap()
+            .is_selected,
+        Some(true)
+    );
+    let generation = primary.generation.as_deref().unwrap();
     let token = writer.prepare_backup_rebuild(generation).unwrap();
     writer.rebuild_backup(generation, &token).unwrap();
     assert_eq!(
@@ -946,12 +983,93 @@ fn fixed_name_backup_remains_inspectable_after_rebuild_and_selector_damage() {
     assert_eq!(family(&legacy), original);
 }
 
+#[test]
+fn migration_exposes_verified_history_through_one_ordered_cursor() {
+    use configuration_storage::SnapshotCandidateSource::Generation;
+
+    let root = tempfile::tempdir().unwrap();
+    let (writer, old_id, old_snapshot) = legacy_fixture(root.path(), &[0, 128, 255]);
+    let original = family(&path(root.path(), &old_id));
+    let old_generation = old_snapshot.generation.as_deref().unwrap();
+    let old_candidate = writer.read_snapshot_candidate(&old_id).unwrap();
+    let held_review = writer
+        .prepare_snapshot_candidate_restore(&old_id, old_generation, old_candidate.modified_at)
+        .unwrap();
+
+    let premature = format!("native:{old_id}");
+    let premature_path = path(root.path(), &premature);
+    fs::create_dir(premature_path.parent().unwrap()).unwrap();
+    fs::write(&premature_path, b"uncommitted candidate").unwrap();
+    let before = writer
+        .list_snapshot_candidates(8, None, Some(Generation))
+        .unwrap();
+    let [legacy] = before.candidates.as_slice() else {
+        panic!("only legacy history is visible before the format switch");
+    };
+    assert_eq!(legacy.id, old_id);
+    assert_eq!(legacy.is_selected, Some(true));
+    assert_eq!(
+        writer.read_snapshot_candidate(&premature).unwrap_err().code,
+        ErrorCode::SnapshotCandidateMissing
+    );
+    fs::remove_file(premature_path).unwrap();
+
+    let newer = writer.save(Some(old_generation), b"native edit").unwrap();
+    let first = writer
+        .list_snapshot_candidates(1, None, Some(Generation))
+        .unwrap();
+    let [legacy] = first.candidates.as_slice() else {
+        panic!("one legacy candidate precedes the native candidate");
+    };
+    assert_eq!(legacy.id, old_id);
+    assert_eq!(legacy.is_selected, Some(false));
+    assert_eq!(first.next_cursor.as_deref(), Some(old_id.as_str()));
+    let second = writer
+        .list_snapshot_candidates(1, first.next_cursor.as_deref(), Some(Generation))
+        .unwrap();
+    let [native] = second.candidates.as_slice() else {
+        panic!("one native candidate follows the legacy candidate");
+    };
+    assert_eq!(native.id, selected(root.path()));
+    assert_eq!(native.is_selected, Some(true));
+    assert!(second.next_cursor.is_none());
+    assert_eq!(
+        writer.read_snapshot_candidate(&native.id).unwrap().snapshot,
+        newer
+    );
+    assert_eq!(
+        writer
+            .restore_snapshot(&held_review.payload, &held_review.token)
+            .unwrap_err()
+            .code,
+        ErrorCode::RestoreChanged
+    );
+
+    let retained = writer.read_snapshot_candidate(&old_id).unwrap();
+    assert_eq!(retained.snapshot, old_snapshot);
+    assert_eq!(retained.is_selected, Some(false));
+    let review = writer
+        .prepare_snapshot_candidate_restore(&old_id, old_generation, retained.modified_at)
+        .unwrap();
+    let restored = writer
+        .restore_snapshot(&review.payload, &review.token)
+        .unwrap();
+    assert_eq!(restored.payload, old_snapshot.payload);
+    assert_ne!(restored.generation, old_snapshot.generation);
+    assert_ne!(restored.generation, newer.generation);
+    assert_eq!(store(root.path()).load().unwrap(), restored);
+    unchanged(&original);
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn unreadable_selector_is_advisory_only_for_candidate_inspection() {
     use configuration_storage::SnapshotCandidateSource::{Backup, Generation};
 
-    for (marker_name, source) in [("active-backup", Backup), ("active-generation", Generation)] {
+    for (marker_name, source) in [
+        ("active-backup-v2", Backup),
+        ("active-generation-v2", Generation),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let writer = store(root.path());
         let saved = writer.save(None, b"verified candidate").unwrap();
@@ -1026,7 +1144,7 @@ fn scoped_catalog_pages_validate_cursors_and_isolate_other_directories() {
     let root = tempfile::tempdir().unwrap();
     let writer = store(root.path());
     writer.save(None, b"verified generation").unwrap();
-    let generations = root.path().join("Generations");
+    let generations = root.path().join("GenerationsV2");
     let backups = root.path().join("Backups");
     fs::create_dir(&backups).unwrap();
     fs::write(backups.join("snapshot.sqlite"), b"candidate only").unwrap();

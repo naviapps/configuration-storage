@@ -63,6 +63,10 @@ fn owner_alphabet_length_and_payload_limit_boundaries_are_shared_by_both_open_mo
             maximum_payload_bytes,
         };
         let created = ConfigurationStore::open(configuration.clone()).unwrap();
+        assert_eq!(
+            fs::read_to_string(configuration.directory.join("store-owner")).unwrap(),
+            format!("v2:{}", configuration.owner)
+        );
         let existing = ConfigurationStore::open_existing(configuration.clone()).unwrap();
         for store in [created, existing] {
             assert_eq!(store.configuration().owner, configuration.owner);

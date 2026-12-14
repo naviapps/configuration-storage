@@ -1,4 +1,5 @@
 use super::*;
+use crate::filesystem::Layout;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -16,15 +17,49 @@ fn setup() -> (tempfile::TempDir, ConfigurationStore) {
     let store = ConfigurationStore::open(configuration(directory.path())).unwrap();
     (directory, store)
 }
+
+fn setup_legacy(payload: &[u8]) -> (tempfile::TempDir, ConfigurationStore, Snapshot) {
+    let directory = tempfile::tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+    let root = directory.path();
+    let configuration = configuration(root);
+    let lease = filesystem::lock(root).unwrap();
+    fs::write(root.join("store-owner"), configuration.owner.as_bytes()).unwrap();
+    let generations = root.join(Layout::Legacy.generations());
+    fs::create_dir(&generations).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = generations.join(Layout::Legacy.snapshot_filename(&id));
+    fs::File::create(&path).unwrap();
+    let generation = database::initialize(&path, &configuration, payload).unwrap();
+    fs::write(root.join(Layout::Legacy.active_generation()), id).unwrap();
+    drop(lease);
+    let store = ConfigurationStore::open_existing(configuration).unwrap();
+    (directory, store, Snapshot::initialized(generation, payload))
+}
+
+fn store_layout(root: &Path) -> Layout {
+    if fs::read(root.join("store-owner"))
+        .unwrap()
+        .starts_with(b"v2:")
+    {
+        Layout::Native
+    } else {
+        Layout::Legacy
+    }
+}
+
 fn selected(root: &Path) -> PathBuf {
-    let name = fs::read_to_string(root.join("active-generation")).unwrap();
-    root.join("Generations").join(name + ".sqlite")
+    let layout = store_layout(root);
+    let name = fs::read_to_string(root.join(layout.active_generation())).unwrap();
+    root.join(layout.generations())
+        .join(layout.snapshot_filename(&name))
 }
 fn checkpoint_path(root: &Path) -> PathBuf {
-    let marker = root.join("active-backup");
+    let layout = filesystem::backup_layout(root, None, store_layout(root)).unwrap();
+    let marker = root.join(layout.active_backup());
     if marker.exists() {
         let name = fs::read_to_string(marker).unwrap();
-        root.join("Backups").join(format!("{name}.sqlite"))
+        root.join(layout.backups())
+            .join(layout.snapshot_filename(&name))
     } else {
         root.join("Backups/snapshot.sqlite")
     }
@@ -72,7 +107,7 @@ fn explicit_restoration_retains_original_primary_selectors_for_both_restore_path
             checkpoint(&store, initial.generation.as_deref().unwrap()).unwrap();
             let primary = selected(directory.path());
             let original = fs::read(&primary).unwrap();
-            fs::write(directory.path().join("active-generation"), marker).unwrap();
+            fs::write(directory.path().join("active-generation-v2"), marker).unwrap();
             assert_eq!(
                 failure(store.save(initial.generation.as_deref(), b"stale save")).code,
                 ErrorCode::InvalidStoredData
@@ -91,7 +126,7 @@ fn explicit_restoration_retains_original_primary_selectors_for_both_restore_path
             assert_eq!(fs::read(primary).unwrap(), original);
             let captures: Vec<_> = fs::read_dir(directory.path().join("Recovery"))
                 .unwrap()
-                .map(|entry| entry.unwrap().path().join("active-generation"))
+                .map(|entry| entry.unwrap().path().join("active-generation-v2"))
                 .filter(|path| path.exists())
                 .collect();
             assert_eq!(captures.len(), 1);
@@ -106,7 +141,7 @@ fn selector_capture_failure_blocks_publication_and_can_retry_without_losing_data
     let initial = store.save(None, b"accepted original").unwrap();
     let primary = selected(directory.path());
     let original = fs::read(&primary).unwrap();
-    let marker = fs::read(directory.path().join("active-generation")).unwrap();
+    let marker = fs::read(directory.path().join("active-generation-v2")).unwrap();
     let token = store.prepare_restore(b"reviewed replacement").unwrap();
     let obstruction = directory.path().join("Recovery");
     fs::write(&obstruction, b"owned capture obstruction").unwrap();
@@ -115,13 +150,13 @@ fn selector_capture_failure_blocks_publication_and_can_retry_without_losing_data
         ErrorCode::InvalidStoredData
     );
     assert_eq!(
-        fs::read(directory.path().join("active-generation")).unwrap(),
+        fs::read(directory.path().join("active-generation-v2")).unwrap(),
         marker
     );
     assert_eq!(fs::read(&primary).unwrap(), original);
     assert_eq!(store.load().unwrap(), initial);
     assert_eq!(
-        fs::read_dir(directory.path().join("Generations"))
+        fs::read_dir(directory.path().join("GenerationsV2"))
             .unwrap()
             .count(),
         1
@@ -141,13 +176,15 @@ fn failure<T>(result: Result<T, Failure>) -> Failure {
 }
 
 fn replace_payload_without_advancing_nonce(root: &Path, payload: &[u8]) {
-    let connection = rusqlite::Connection::open(selected(root)).unwrap();
-    connection
-        .execute(
-            "UPDATE store_state SET payload=?1,digest=?2 WHERE id=1",
-            rusqlite::params![payload, snapshot::payload_digest(payload)],
-        )
-        .unwrap();
+    let path = selected(root);
+    let configuration = configuration(root);
+    let mut record = native_snapshot::read(&path, &configuration).unwrap();
+    record.payload = payload.to_vec();
+    record.checksum = snapshot::payload_digest(payload);
+    record.generation =
+        snapshot::editing_generation(&configuration.owner, &record.nonce, &record.checksum);
+    let stage = native_snapshot::stage_checkpoint(root, &configuration, &record).unwrap();
+    filesystem::atomic_replace(&stage, &path).unwrap();
 }
 
 #[test]
@@ -338,7 +375,7 @@ fn failed_initial_publication_can_retry_without_repairing_the_store() {
 
     for reopen in [false, true] {
         let (dir, store) = setup();
-        filesystem::directory(&dir.path().join("Generations")).unwrap();
+        filesystem::directory(&dir.path().join("GenerationsV2")).unwrap();
         let permissions = fs::metadata(dir.path()).unwrap().permissions();
         // Permit the database write but reject publishing its marker in the parent.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
@@ -346,7 +383,7 @@ fn failed_initial_publication_can_retry_without_repairing_the_store() {
         fs::set_permissions(dir.path(), permissions).unwrap();
 
         assert_eq!(failure(result).code, ErrorCode::IoFailure);
-        assert!(!dir.path().join("active-generation").exists());
+        assert!(!dir.path().join("active-generation-v2").exists());
         let retrying = if reopen {
             ConfigurationStore::open(configuration(dir.path())).unwrap()
         } else {
@@ -365,7 +402,7 @@ fn failed_initial_acknowledgment_preserves_the_published_generation() {
     use std::os::unix::fs::PermissionsExt;
 
     let (dir, store) = setup();
-    filesystem::directory(&dir.path().join("Generations")).unwrap();
+    filesystem::directory(&dir.path().join("GenerationsV2")).unwrap();
     let permissions = fs::metadata(dir.path()).unwrap().permissions();
     // Creation and rename succeed; opening the parent for its durability sync fails.
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
@@ -633,11 +670,11 @@ fn reconstruction_rejects_changed_primary_backup_or_selector_without_publication
                 ErrorCode::BackupChanged
             }
             _ => {
-                fs::write(dir.path().join("active-backup"), b"changed marker").unwrap();
+                fs::write(dir.path().join("active-backup-v2"), b"changed marker").unwrap();
                 ErrorCode::BackupChanged
             }
         };
-        let selector = fs::read(dir.path().join("active-backup")).unwrap();
+        let selector = fs::read(dir.path().join("active-backup-v2")).unwrap();
         let old_bytes = fs::read(&original).unwrap();
         assert_eq!(
             failure(store.rebuild_backup(generation, &token)).code,
@@ -645,10 +682,13 @@ fn reconstruction_rejects_changed_primary_backup_or_selector_without_publication
         );
         assert_eq!(fs::read(&original).unwrap(), old_bytes);
         assert_eq!(
-            fs::read(dir.path().join("active-backup")).unwrap(),
+            fs::read(dir.path().join("active-backup-v2")).unwrap(),
             selector
         );
-        assert_eq!(fs::read_dir(dir.path().join("Backups")).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(dir.path().join("BackupsV2")).unwrap().count(),
+            1
+        );
     }
 }
 
@@ -731,8 +771,7 @@ fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
             ("", true, true),
             ("-wal", true, true),
         ] {
-            let (dir, store) = setup();
-            let saved = store.save(None, b"valid primary").unwrap();
+            let (dir, store, saved) = setup_legacy(b"valid primary");
             let generation = saved.generation.as_deref().unwrap();
             checkpoint(&store, generation).unwrap();
             let selector = dir.path().join("active-backup");
@@ -789,12 +828,12 @@ fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
                 identity.update(bytes);
             }
             identity.update(
-                filesystem::selection_fingerprint(dir.path())
+                filesystem::selection_fingerprint_at(dir.path(), Layout::Legacy)
                     .unwrap()
                     .digest,
             );
             identity.update(
-                filesystem::backup_fingerprint(dir.path(), None)
+                filesystem::backup_fingerprint_at(dir.path(), None, Layout::Legacy)
                     .unwrap()
                     .digest,
             );
@@ -817,8 +856,7 @@ fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
 
 #[test]
 fn desktop_metadata_keeps_legacy_backup_review_and_restore_available() {
-    let (dir, store) = setup();
-    let saved = store.save(None, b"legacy checkpoint").unwrap();
+    let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
     let generation = saved.generation.as_deref().unwrap();
     checkpoint(&store, generation).unwrap();
     let directory = dir.path().join("Backups");
@@ -861,8 +899,7 @@ fn desktop_metadata_keeps_legacy_backup_review_and_restore_available() {
 
 #[test]
 fn desktop_metadata_does_not_disambiguate_an_orphaned_versioned_family() {
-    let (dir, store) = setup();
-    let saved = store.save(None, b"legacy checkpoint").unwrap();
+    let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
     let generation = saved.generation.as_deref().unwrap();
     checkpoint(&store, generation).unwrap();
     let path = checkpoint_path(dir.path());
@@ -901,7 +938,7 @@ fn candidate_metadata_distinguishes_dangling_and_invalid_backup_selectors() {
         let root = directory.path();
         let saved = store.save(None, b"verified checkpoint").unwrap();
         checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
-        let selector = root.join("active-backup");
+        let selector = root.join("active-backup-v2");
         fs::write(&selector, marker).unwrap();
 
         let page = store
@@ -919,7 +956,13 @@ fn candidate_metadata_distinguishes_dangling_and_invalid_backup_selectors() {
         let rejected = failure(store.read_backup());
         assert_eq!(rejected.code, ErrorCode::InvalidStoredData);
         assert_eq!(
-            fs::read(rejected.recovery_directory.unwrap().join("active-backup")).unwrap(),
+            fs::read(
+                rejected
+                    .recovery_directory
+                    .unwrap()
+                    .join("active-backup-v2")
+            )
+            .unwrap(),
             marker
         );
         assert_eq!(fs::read(selector).unwrap(), marker);
@@ -928,8 +971,7 @@ fn candidate_metadata_distinguishes_dangling_and_invalid_backup_selectors() {
 
 #[test]
 fn legacy_fixed_checkpoint_remains_readable_and_is_retained_during_reconstruction() {
-    let (dir, store) = setup();
-    let saved = store.save(None, b"legacy checkpoint").unwrap();
+    let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
     let generation = saved.generation.as_deref().unwrap();
     checkpoint(&store, generation).unwrap();
     let versioned = checkpoint_path(dir.path());
@@ -967,15 +1009,17 @@ fn ordinary_checkpoint_rotation_does_not_accumulate_healthy_copies() {
         let checkpoint = checkpoint(&store, current.generation.as_deref().unwrap()).unwrap();
         assert_eq!(checkpoint.snapshot, current);
         assert_eq!(checkpoint_path(dir.path()), path);
-        assert_eq!(fs::read_dir(dir.path().join("Backups")).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(dir.path().join("BackupsV2")).unwrap().count(),
+            1
+        );
     }
 }
 
 #[test]
 fn invalid_checkpoint_column_types_are_reconstructible_data_failures() {
     for value in ["42", "'not an opaque blob'"] {
-        let (dir, store) = setup();
-        let saved = store.save(None, b"validated primary").unwrap();
+        let (dir, store, saved) = setup_legacy(b"validated primary");
         let generation = saved.generation.as_deref().unwrap();
         checkpoint(&store, generation).unwrap();
         let old = checkpoint_path(dir.path());
@@ -1000,8 +1044,7 @@ fn invalid_checkpoint_column_types_are_reconstructible_data_failures() {
 
 #[test]
 fn verified_rows_require_unique_ownership_and_bounded_blob_payloads() {
-    let (directory, store) = setup();
-    store.save(None, b"small payload").unwrap();
+    let (directory, store, _) = setup_legacy(b"small payload");
     let connection = rusqlite::Connection::open(selected(directory.path())).unwrap();
     let oversized = vec![1; store.configuration().maximum_payload_bytes + 1];
     connection
@@ -1040,13 +1083,13 @@ fn malformed_checkpoint_selector_is_captured_before_reconstruction() {
     checkpoint(&store, generation).unwrap();
     let old = checkpoint_path(dir.path());
     let bytes = fs::read(&old).unwrap();
-    let marker = dir.path().join("active-backup");
+    let marker = dir.path().join("active-backup-v2");
     fs::write(&marker, b"damaged backup selector").unwrap();
     let error = failure(store.read_backup());
     assert_eq!(error.code, ErrorCode::InvalidStoredData);
     let capture = error.recovery_directory.unwrap();
     assert_eq!(
-        fs::read(capture.join("active-backup")).unwrap(),
+        fs::read(capture.join("active-backup-v2")).unwrap(),
         b"damaged backup selector"
     );
     let token = store.prepare_backup_rebuild(generation).unwrap();
@@ -1056,7 +1099,7 @@ fn malformed_checkpoint_selector_is_captured_before_reconstruction() {
     );
     assert_eq!(fs::read(old).unwrap(), bytes);
     assert_eq!(
-        fs::read(capture.join("active-backup")).unwrap(),
+        fs::read(capture.join("active-backup-v2")).unwrap(),
         b"damaged backup selector"
     );
 }
@@ -1064,7 +1107,7 @@ fn malformed_checkpoint_selector_is_captured_before_reconstruction() {
 #[test]
 fn retained_checkpoint_selector_alone_never_authorizes_reseeding() {
     let (dir, store) = setup();
-    let marker = dir.path().join("active-backup");
+    let marker = dir.path().join("active-backup-v2");
     let bytes = uuid::Uuid::new_v4().to_string();
     fs::write(&marker, &bytes).unwrap();
     assert_eq!(failure(store.load()).code, ErrorCode::InvalidStoredData);
@@ -1073,7 +1116,7 @@ fn retained_checkpoint_selector_alone_never_authorizes_reseeding() {
         ErrorCode::InvalidStoredData
     );
     assert_eq!(fs::read_to_string(marker).unwrap(), bytes);
-    assert!(!dir.path().join("Generations").exists());
+    assert!(!dir.path().join("GenerationsV2").exists());
 }
 
 #[test]
@@ -1084,10 +1127,10 @@ fn missing_selection_with_retained_backup_requires_explicit_restore() {
         checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
         let backup_path = checkpoint_path(dir.path());
         let backup_bytes = fs::read(&backup_path).unwrap();
-        fs::remove_file(dir.path().join("active-generation")).unwrap();
-        fs::remove_dir_all(dir.path().join("Generations")).unwrap();
+        fs::remove_file(dir.path().join("active-generation-v2")).unwrap();
+        fs::remove_dir_all(dir.path().join("GenerationsV2")).unwrap();
         if keep_empty_generations {
-            filesystem::directory(&dir.path().join("Generations")).unwrap();
+            filesystem::directory(&dir.path().join("GenerationsV2")).unwrap();
         }
         let reopened = ConfigurationStore::open(configuration(dir.path())).unwrap();
         let loaded = reopened.load();
@@ -1115,8 +1158,8 @@ fn missing_selection_with_raw_recovery_never_seeds_over_retained_evidence() {
     let bytes = fs::read(&database).unwrap();
     let capture = filesystem::preserve_family(&database, dir.path()).unwrap();
     let retained = capture.join(database.file_name().unwrap());
-    fs::remove_file(dir.path().join("active-generation")).unwrap();
-    fs::remove_dir_all(dir.path().join("Generations")).unwrap();
+    fs::remove_file(dir.path().join("active-generation-v2")).unwrap();
+    fs::remove_dir_all(dir.path().join("GenerationsV2")).unwrap();
 
     let loaded = store.load();
     let seeded = store.save(None, b"must not seed");
@@ -1129,7 +1172,7 @@ fn missing_selection_with_raw_recovery_never_seeds_over_retained_evidence() {
 #[test]
 fn empty_managed_directories_do_not_prevent_first_initialization() {
     let (dir, store) = setup();
-    for name in ["Generations", "Backups", "Recovery"] {
+    for name in ["GenerationsV2", "BackupsV2", "Recovery"] {
         filesystem::directory(&dir.path().join(name)).unwrap();
     }
     assert_eq!(store.load().unwrap().generation, None);
@@ -1200,14 +1243,13 @@ fn missing_or_invalid_selected_generation_never_seeds_an_empty_store() {
         failure(store.save(None, b"replacement")).code,
         ErrorCode::InvalidStoredData
     );
-    fs::write(dir.path().join("active-generation"), b"../../elsewhere").unwrap();
+    fs::write(dir.path().join("active-generation-v2"), b"../../elsewhere").unwrap();
     assert_eq!(failure(store.load()).code, ErrorCode::InvalidStoredData);
     assert!(a.generation.is_some());
 }
 #[test]
 fn foreign_owners_and_newer_schema_are_not_modified() {
-    let (dir, store) = setup();
-    store.save(None, b"value").unwrap();
+    let (dir, store, _) = setup_legacy(b"value");
     let original = selected(dir.path());
     let before = fs::read(&original).unwrap();
     let mut other = configuration(dir.path());
@@ -1233,10 +1275,10 @@ fn payload_digest_and_exclusive_root_lock_protect_against_external_changes() {
     let lease = filesystem::lock(dir.path()).unwrap();
     assert_eq!(failure(store.load()).code, ErrorCode::Busy);
     drop(lease);
-    rusqlite::Connection::open(selected(dir.path()))
-        .unwrap()
-        .execute("UPDATE store_state SET payload=?1", [b"bad".as_slice()])
-        .unwrap();
+    let path = selected(dir.path());
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(path, bytes).unwrap();
     assert_eq!(failure(store.load()).code, ErrorCode::InvalidStoredData);
 }
 
@@ -1268,8 +1310,8 @@ fn checked_save_holds_the_lease_and_rejection_leaves_the_selection_untouched() {
         store.save_generation_checked(None, b"first", reject),
         Err(Rejection::Host)
     );
-    assert!(!directory.path().join("Generations").exists());
-    assert!(!directory.path().join("active-generation").exists());
+    assert!(!directory.path().join("GenerationsV2").exists());
+    assert!(!directory.path().join("active-generation-v2").exists());
 
     let initial = store.save(None, b"initial").unwrap();
     let expected = initial.generation.as_deref();
@@ -1418,7 +1460,7 @@ fn generated_subdirectories_cannot_redirect_storage_outside_its_root() {
     let (dir, store) = setup();
     store.save(None, b"inside").unwrap();
     let foreign = tempfile::tempdir().unwrap();
-    let old = dir.path().join("Generations");
+    let old = dir.path().join("GenerationsV2");
     let renamed = dir.path().join("retained");
     fs::rename(&old, &renamed).unwrap();
     std::os::unix::fs::symlink(foreign.path(), &old).unwrap();
@@ -1428,8 +1470,7 @@ fn generated_subdirectories_cannot_redirect_storage_outside_its_root() {
 
 #[test]
 fn valid_utf16_sqlite_envelope_can_be_read_and_updated() {
-    let (dir, store) = setup();
-    let expected = store.save(None, b"original").unwrap();
+    let (dir, store, expected) = setup_legacy(b"original");
     let path = selected(dir.path());
     let original = rusqlite::Connection::open(&path).unwrap();
     let schema: String = original
@@ -1488,8 +1529,7 @@ fn unexpected_sqlite_schema_cannot_acknowledge_a_write() {
         "CREATE INDEX extra ON store_state(owner)",
         "ALTER TABLE store_state ADD COLUMN extra TEXT",
     ] {
-        let (dir, store) = setup();
-        let saved = store.save(None, b"retain").unwrap();
+        let (dir, store, saved) = setup_legacy(b"retain");
         let path = selected(dir.path());
         rusqlite::Connection::open(&path)
             .unwrap()
@@ -1510,8 +1550,7 @@ fn unexpected_sqlite_schema_cannot_acknowledge_a_write() {
 
 #[test]
 fn unexpected_backup_trigger_cannot_change_restored_payload_or_generation() {
-    let (dir, store) = setup();
-    let saved = store.save(None, b"retain").unwrap();
+    let (dir, store, saved) = setup_legacy(b"retain");
     let backup = checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
     let path = checkpoint_path(dir.path());
     rusqlite::Connection::open(&path)
@@ -1537,8 +1576,7 @@ fn unexpected_backup_trigger_cannot_change_restored_payload_or_generation() {
 
 #[test]
 fn accepted_writes_require_one_row_and_the_actual_expected_snapshot() {
-    let (dir, store) = setup();
-    let saved = store.save(None, b"retain").unwrap();
+    let (dir, store, saved) = setup_legacy(b"retain");
     let path = selected(dir.path());
     let mut connection = database::open(&path, true).unwrap();
     let transaction = connection.transaction().unwrap();
@@ -1624,14 +1662,14 @@ fn recovery_tokens_bind_raw_damage_absence_and_sidecars_without_opening_selected
             "corrupt" => fs::write(&old, b"corrupt database bytes").unwrap(),
             "missing" => fs::remove_file(&old).unwrap(),
             "missing-directory" => fs::rename(
-                dir.path().join("Generations"),
+                dir.path().join("GenerationsV2"),
                 dir.path().join("retained-generations"),
             )
             .unwrap(),
             "marker-corrupt" => {
-                fs::write(dir.path().join("active-generation"), b"../../outside").unwrap()
+                fs::write(dir.path().join("active-generation-v2"), b"../../outside").unwrap()
             }
-            "marker-missing" => fs::remove_file(dir.path().join("active-generation")).unwrap(),
+            "marker-missing" => fs::remove_file(dir.path().join("active-generation-v2")).unwrap(),
             suffix => fs::write(
                 filesystem::family_member(&old, suffix),
                 b"raw interrupted evidence",
@@ -1693,9 +1731,9 @@ fn fingerprints_stream_all_bytes_and_distinguish_missing_from_empty_files() {
         failure(store.restore_backup(&absent.token)).code,
         ErrorCode::BackupChanged
     );
-    fs::remove_file(dir.path().join("active-generation")).unwrap();
+    fs::remove_file(dir.path().join("active-generation-v2")).unwrap();
     let no_marker = store.read_backup().unwrap();
-    fs::write(dir.path().join("active-generation"), b"").unwrap();
+    fs::write(dir.path().join("active-generation-v2"), b"").unwrap();
     let empty_marker = store.read_backup().unwrap();
     assert_ne!(no_marker.token, empty_marker.token);
     assert_eq!(
@@ -1790,12 +1828,9 @@ fn successful_backup_publication_matches_requested_generation_and_payload() {
     assert_eq!(published.snapshot, newer);
     let path = checkpoint_path(dir.path());
     assert_eq!(
-        database::read_snapshot(
-            &path,
-            &configuration(dir.path()),
-            database::SnapshotRead::VerifiedReadOnly,
-        )
-        .unwrap(),
+        native_snapshot::read(&path, &configuration(dir.path()))
+            .unwrap()
+            .into_snapshot(),
         newer
     );
     assert_eq!(store.read_backup().unwrap(), published);
@@ -1844,8 +1879,7 @@ fn recovery_capture_preserves_read_only_source_bytes_without_changing_its_permis
 
 #[test]
 fn a_live_backup_wal_is_captured_before_any_sqlite_read_or_replacement() {
-    let (dir, store) = setup();
-    let saved = store.save(None, b"backup").unwrap();
+    let (dir, store, saved) = setup_legacy(b"backup");
     checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
     let newer = store.save(saved.generation.as_deref(), b"newer").unwrap();
     let path = checkpoint_path(dir.path());
@@ -1882,8 +1916,7 @@ fn a_live_backup_wal_is_captured_before_any_sqlite_read_or_replacement() {
 fn reported_failure_keeps_the_only_pre_open_capture_of_each_selected_family() {
     for operation in ["load", "save", "create-backup"] {
         for damage in ["unreadable", "invalid-payload-digest"] {
-            let (dir, store) = setup();
-            let saved = store.save(None, b"original opaque bytes").unwrap();
+            let (dir, store, saved) = setup_legacy(b"original opaque bytes");
             let path = selected(dir.path());
             if damage == "unreadable" {
                 fs::write(&path, b"owned fixture is not SQLite").unwrap();
@@ -1932,17 +1965,14 @@ fn reported_failure_keeps_the_only_pre_open_capture_of_each_selected_family() {
             assert_eq!(
                 fs::read(recovery.join(journal.file_name().unwrap())).unwrap(),
                 journal_bytes,
-                "{operation}/{damage}: original journal bytes even if SQLite discarded it"
+                "{operation}/{damage}: original journal bytes"
             );
             assert_eq!(fs::read(&path).unwrap(), original, "{operation}/{damage}");
-            if operation != "create-backup" {
-                // Exercise the actual journal-discard path, not only a failed open
-                // that happened to leave its sidecars untouched.
-                assert!(
-                    !journal.exists(),
-                    "{operation}/{damage}: SQLite discarded the invalid journal"
-                );
-            }
+            assert_eq!(
+                fs::read(&journal).unwrap(),
+                journal_bytes,
+                "{operation}/{damage}"
+            );
         }
     }
 }
@@ -1955,14 +1985,14 @@ fn unrelated_backup_entries_do_not_block_or_invalidate_reconstruction() {
     checkpoint(&store, generation).unwrap();
     let old = checkpoint_path(dir.path());
     let bytes = fs::read(&old).unwrap();
-    fs::remove_file(dir.path().join("active-backup")).unwrap();
-    let notes = dir.path().join("Backups/notes");
+    fs::remove_file(dir.path().join("active-backup-v2")).unwrap();
+    let notes = dir.path().join("BackupsV2/notes");
     fs::create_dir(&notes).unwrap();
     let note = notes.join("keep.txt");
     fs::write(&note, b"old").unwrap();
     let token = store.prepare_backup_rebuild(generation).unwrap();
     fs::write(&note, b"edited").unwrap();
-    fs::write(dir.path().join("Backups/other.sqlite"), b"unmanaged").unwrap();
+    fs::write(dir.path().join("BackupsV2/other.snapshot"), b"unmanaged").unwrap();
     assert_eq!(
         store.rebuild_backup(generation, &token).unwrap().snapshot,
         saved
@@ -1970,15 +2000,14 @@ fn unrelated_backup_entries_do_not_block_or_invalidate_reconstruction() {
     assert_eq!(fs::read(old).unwrap(), bytes);
     assert_eq!(fs::read(note).unwrap(), b"edited");
     assert_eq!(
-        fs::read(dir.path().join("Backups/other.sqlite")).unwrap(),
+        fs::read(dir.path().join("BackupsV2/other.snapshot")).unwrap(),
         b"unmanaged"
     );
 }
 
 #[test]
 fn ambiguous_backup_review_still_binds_orphaned_managed_sidecars() {
-    let (dir, store) = setup();
-    let saved = store.save(None, b"verified primary").unwrap();
+    let (dir, store, saved) = setup_legacy(b"verified primary");
     let generation = saved.generation.as_deref().unwrap();
     checkpoint(&store, generation).unwrap();
     let marker = dir.path().join("active-backup");
@@ -2000,7 +2029,7 @@ fn reconstruction_does_not_replace_a_damaged_selector_if_capture_failed() {
     let saved = store.save(None, b"verified primary").unwrap();
     let generation = saved.generation.as_deref().unwrap();
     checkpoint(&store, generation).unwrap();
-    let marker = dir.path().join("active-backup");
+    let marker = dir.path().join("active-backup-v2");
     fs::write(&marker, b"damaged selector").unwrap();
     fs::write(dir.path().join("Recovery"), b"non-directory evidence").unwrap();
     let token = store.prepare_backup_rebuild(generation).unwrap();
@@ -2016,9 +2045,8 @@ fn reconstruction_does_not_replace_a_damaged_selector_if_capture_failed() {
 }
 
 #[test]
-fn oversized_sidecar_blocks_live_open_capture_and_restore_review_without_mutation() {
-    let (dir, store) = setup();
-    let saved = store.save(None, b"verified primary").unwrap();
+fn oversized_legacy_sidecar_blocks_read_capture_and_restore_review_without_mutation() {
+    let (dir, store, saved) = setup_legacy(b"verified primary");
     let generation = saved.generation.as_deref().unwrap();
     checkpoint(&store, generation).unwrap();
     let primary = selected(dir.path());

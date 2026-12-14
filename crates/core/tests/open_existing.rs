@@ -1,3 +1,6 @@
+#[path = "fixtures/legacy.rs"]
+mod legacy;
+
 use configuration_storage::{Configuration, ConfigurationStore, ErrorCode, Failure, Snapshot};
 use std::{
     ffi::OsString,
@@ -32,9 +35,11 @@ fn fixture() -> tempfile::TempDir {
     tempfile::tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap()
 }
 
-fn selected_database(directory: &Path) -> PathBuf {
-    let name = fs::read_to_string(directory.join("active-generation")).unwrap();
-    directory.join("Generations").join(format!("{name}.sqlite"))
+fn selected_snapshot(directory: &Path) -> PathBuf {
+    let name = fs::read_to_string(directory.join("active-generation-v2")).unwrap();
+    directory
+        .join("GenerationsV2")
+        .join(format!("{name}.snapshot"))
 }
 
 #[cfg(windows)]
@@ -53,22 +58,22 @@ fn junction(directory: &Path, name: &'static str, target: &'static str) {
 }
 
 #[cfg(windows)]
-fn only_sqlite_file(directory: &Path) -> std::path::PathBuf {
+fn only_native_snapshot(directory: &Path) -> std::path::PathBuf {
     let mut files = entries(directory)
         .into_iter()
         .filter(|name| {
             Path::new(name)
                 .extension()
-                .is_some_and(|extension| extension == "sqlite")
+                .is_some_and(|extension| extension == "snapshot")
         })
         .map(|name| directory.join(name));
-    let database = files.next().expect("fixture must have a SQLite generation");
+    let snapshot = files.next().expect("fixture must have a native snapshot");
     assert!(
         files.next().is_none(),
-        "fixture must have only one SQLite generation"
+        "fixture must have only one native snapshot"
     );
-    assert!(fs::symlink_metadata(&database).unwrap().is_file());
-    database
+    assert!(fs::symlink_metadata(&snapshot).unwrap().is_file());
+    snapshot
 }
 
 #[test]
@@ -103,16 +108,18 @@ fn only_an_absent_root_is_missing_and_rejected_roots_are_unchanged() {
             assert_eq!(fs::read(directory.join(name)).unwrap(), b"unclaimed bytes");
         }
     }
-    fs::write(directory.join("store-owner"), b"com.example.foreign").unwrap();
-    assert_eq!(
-        failure(ConfigurationStore::open_existing(config(&directory))).code,
-        ErrorCode::OwnerMismatch
-    );
-    assert!(!directory.join("store.lock").exists());
-    assert_eq!(
-        fs::read(directory.join("store-owner")).unwrap(),
-        b"com.example.foreign"
-    );
+    for owner in ["com.example.foreign", "v2:com.example.foreign"] {
+        fs::write(directory.join("store-owner"), owner).unwrap();
+        assert_eq!(
+            failure(ConfigurationStore::open_existing(config(&directory))).code,
+            ErrorCode::OwnerMismatch
+        );
+        assert!(!directory.join("store.lock").exists());
+        assert_eq!(
+            fs::read(directory.join("store-owner")).unwrap(),
+            owner.as_bytes()
+        );
+    }
     assert_eq!(
         fs::read(directory.join("unrelated-file")).unwrap(),
         b"unclaimed bytes"
@@ -147,7 +154,13 @@ fn malformed_ownership_and_missing_or_invalid_locks_are_not_repaired() {
     assert!(entries(&marker).is_empty());
     fs::remove_dir(&marker).unwrap();
 
-    for bytes in [&b""[..], b"com.example\nfixture", b"\xff", &[b'a'; 1025]] {
+    for bytes in [
+        &b""[..],
+        b"com.example\nfixture",
+        b"\xff",
+        &[b'a'; 1025],
+        b"v2:",
+    ] {
         fs::write(&marker, bytes).unwrap();
         assert_eq!(
             failure(ConfigurationStore::open_existing(config(directory))).code,
@@ -156,7 +169,7 @@ fn malformed_ownership_and_missing_or_invalid_locks_are_not_repaired() {
         assert_eq!(fs::read(&marker).unwrap(), bytes);
         assert!(!lock.exists());
     }
-    fs::write(&marker, OWNER).unwrap();
+    fs::write(&marker, format!("v2:{OWNER}")).unwrap();
     assert_eq!(
         failure(ConfigurationStore::open_existing(config(directory))).code,
         ErrorCode::InvalidStoredData
@@ -221,7 +234,7 @@ fn existing_admission_distinguishes_owned_empty_from_initialized_and_requires_th
     assert!(!lock_path.exists());
     assert_eq!(
         fs::read(directory.join("store-owner")).unwrap(),
-        OWNER.as_bytes()
+        format!("v2:{OWNER}").as_bytes()
     );
 }
 
@@ -235,8 +248,8 @@ fn foreign_admission_preserves_the_selected_store_and_opaque_bytes() {
     let paths = [
         directory.join("store-owner"),
         directory.join("store.lock"),
-        directory.join("active-generation"),
-        selected_database(&directory),
+        directory.join("active-generation-v2"),
+        selected_snapshot(&directory),
     ];
     let files = paths.map(|path| {
         let bytes = fs::read(&path).unwrap();
@@ -269,9 +282,9 @@ fn malformed_selection_is_rejected_on_load_without_replacing_saved_bytes() {
         let directory = parent.path().join("store");
         let writer = ConfigurationStore::open(config(&directory)).unwrap();
         writer.save(None, &[0, 255, 42]).unwrap();
-        let database = selected_database(&directory);
-        let original = fs::read(&database).unwrap();
-        let selector = directory.join("active-generation");
+        let snapshot = selected_snapshot(&directory);
+        let original = fs::read(&snapshot).unwrap();
+        let selector = directory.join("active-generation-v2");
         fs::write(&selector, malformed).unwrap();
         let before = entries(&directory);
         assert!(!directory.join("Recovery").exists());
@@ -279,7 +292,7 @@ fn malformed_selection_is_rejected_on_load_without_replacing_saved_bytes() {
         let existing = ConfigurationStore::open_existing(config(&directory)).unwrap();
         assert_eq!(entries(&directory), before);
         assert_eq!(fs::read(&selector).unwrap(), malformed);
-        assert_eq!(fs::read(&database).unwrap(), original);
+        assert_eq!(fs::read(&snapshot).unwrap(), original);
 
         assert_eq!(failure(existing.load()).code, ErrorCode::InvalidStoredData);
         assert_eq!(
@@ -287,26 +300,36 @@ fn malformed_selection_is_rejected_on_load_without_replacing_saved_bytes() {
             ErrorCode::InvalidStoredData
         );
         assert_eq!(fs::read(&selector).unwrap(), malformed);
-        assert_eq!(fs::read(&database).unwrap(), original);
+        assert_eq!(fs::read(&snapshot).unwrap(), original);
         assert_eq!(
-            entries(&directory.join("Generations")),
-            [database.file_name().unwrap().to_os_string()]
+            entries(&directory.join("GenerationsV2")),
+            [snapshot.file_name().unwrap().to_os_string()]
         );
     }
 }
 
 #[test]
-fn admission_does_not_open_sqlite_and_corruption_is_not_an_empty_store() {
+fn legacy_admission_defers_sqlite_reads_and_preserves_the_corrupt_original() {
     let parent = fixture();
     let directory = parent.path().join("store");
-    let writer = ConfigurationStore::open(config(&directory)).unwrap();
-    let saved = writer.save(None, b"prior accepted contents").unwrap();
-    checkpoint(&writer, saved.generation.as_deref().unwrap()).unwrap();
-    drop(writer);
-
+    fs::create_dir_all(directory.join("Generations")).unwrap();
+    fs::create_dir(directory.join("Backups")).unwrap();
+    fs::write(directory.join("store-owner"), OWNER).unwrap();
+    fs::write(directory.join("store.lock"), []).unwrap();
     let selector = directory.join("active-generation");
-    let name = fs::read_to_string(&selector).unwrap();
+    let name = "298bd358-cc02-4d01-ad61-519640411eb3";
+    fs::write(&selector, name).unwrap();
     let database = directory.join("Generations").join(format!("{name}.sqlite"));
+    let payload = b"prior accepted contents";
+    legacy::create(&database, OWNER, name, payload)
+        .close()
+        .unwrap();
+    fs::copy(&database, directory.join("Backups/snapshot.sqlite")).unwrap();
+    let saved = ConfigurationStore::open_existing(config(&directory))
+        .unwrap()
+        .load()
+        .unwrap();
+
     let connection = rusqlite::Connection::open(&database).unwrap();
     connection
         .execute(
@@ -387,10 +410,10 @@ fn existing_admission_resolves_parent_junctions_but_rejects_junction_roots() {
     let directory = real.join("store");
     let store = ConfigurationStore::open(config(&directory)).unwrap();
     let saved = store.save(None, b"owned contents").unwrap();
-    let database = only_sqlite_file(&directory.join("Generations"));
-    let bytes = fs::read(&database).unwrap();
+    let snapshot = only_native_snapshot(&directory.join("GenerationsV2"));
+    let bytes = fs::read(&snapshot).unwrap();
     let original_entries = entries(&directory);
-    let markers = ["store-owner", "store.lock", "active-generation"];
+    let markers = ["store-owner", "store.lock", "active-generation-v2"];
     let original_markers = markers.map(|name| fs::read(directory.join(name)).unwrap());
 
     junction(parent.path(), "parent-alias", "real");
@@ -427,7 +450,7 @@ fn existing_admission_resolves_parent_junctions_but_rejects_junction_roots() {
         markers.map(|name| fs::read(directory.join(name)).unwrap()),
         original_markers
     );
-    assert_eq!(fs::read(database).unwrap(), bytes);
+    assert_eq!(fs::read(snapshot).unwrap(), bytes);
 }
 
 #[cfg(windows)]
@@ -437,14 +460,14 @@ fn junctioned_generations_are_rejected_without_changing_the_target() {
     let directory = parent.path().join("store");
     let store = ConfigurationStore::open(config(&directory)).unwrap();
     let saved = store.save(None, b"owned contents").unwrap();
-    let generations = directory.join("Generations");
+    let generations = directory.join("GenerationsV2");
     let retained = parent.path().join("retained-generations");
     fs::rename(&generations, &retained).unwrap();
-    let database = only_sqlite_file(&retained);
-    let bytes = fs::read(&database).unwrap();
+    let snapshot = only_native_snapshot(&retained);
+    let bytes = fs::read(&snapshot).unwrap();
     let retained_entries = entries(&retained);
-    let selector = fs::read(directory.join("active-generation")).unwrap();
-    junction(&directory, "Generations", "..\\retained-generations");
+    let selector = fs::read(directory.join("active-generation-v2")).unwrap();
+    junction(&directory, "GenerationsV2", "..\\retained-generations");
     let target = fs::read_link(&generations).unwrap();
     let original_entries = entries(&directory);
     let parent_entries = entries(parent.path());
@@ -457,9 +480,9 @@ fn junctioned_generations_are_rejected_without_changing_the_target() {
     assert_eq!(entries(&directory), original_entries);
     assert_eq!(entries(parent.path()), parent_entries);
     assert_eq!(entries(&retained), retained_entries);
-    assert_eq!(fs::read(database).unwrap(), bytes);
+    assert_eq!(fs::read(snapshot).unwrap(), bytes);
     assert_eq!(
-        fs::read(directory.join("active-generation")).unwrap(),
+        fs::read(directory.join("active-generation-v2")).unwrap(),
         selector
     );
     assert_eq!(fs::read_link(&generations).unwrap(), target);
@@ -468,13 +491,4 @@ fn junctioned_generations_are_rejected_without_changing_the_target() {
     fs::remove_dir(&generations).unwrap();
     fs::rename(retained, generations).unwrap();
     assert_eq!(store.load().unwrap(), saved);
-}
-
-// Most fixtures need a reviewed healthy checkpoint; race tests pass captured tokens explicitly.
-fn checkpoint(
-    store: &ConfigurationStore,
-    generation: &str,
-) -> Result<configuration_storage::BackupSnapshot, Failure> {
-    let preparation = store.prepare_backup(generation)?;
-    store.create_backup(generation, &preparation.token)
 }

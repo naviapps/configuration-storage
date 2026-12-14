@@ -1,67 +1,82 @@
+#[path = "fixtures/legacy.rs"]
+mod legacy;
+
 use configuration_storage::{
     BackupSnapshot, CheckpointAction, Configuration, ConfigurationStore, ErrorCode, Failure,
 };
-use sha2::{Digest, Sha256};
+use rusqlite::{Connection, params};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+use uuid::Uuid;
+
+const OWNER: &str = "rotation.tests";
+const BACKUP_SELECTOR: &str = "active-backup-v2";
+const BACKUPS: &str = "BackupsV2";
 
 fn open(root: &Path) -> ConfigurationStore {
     ConfigurationStore::open(Configuration {
         directory: root.to_owned(),
-        owner: "rotation.tests".into(),
+        owner: OWNER.into(),
         maximum_payload_bytes: 1024,
     })
     .unwrap()
 }
 
-fn selected_path(root: &Path, marker: &str, directory: &str) -> PathBuf {
-    root.join(directory).join(format!(
-        "{}.sqlite",
-        fs::read_to_string(root.join(marker)).unwrap()
-    ))
+fn native_snapshot_path(root: &Path, selector: &str, directory: &str) -> PathBuf {
+    let id = fs::read_to_string(root.join(selector)).unwrap();
+    assert_eq!(Uuid::parse_str(&id).unwrap().to_string(), id);
+    root.join(directory).join(format!("{id}.snapshot"))
 }
 fn backup_path(root: &Path) -> PathBuf {
-    selected_path(root, "active-backup", "Backups")
+    native_snapshot_path(root, BACKUP_SELECTOR, BACKUPS)
 }
 fn primary_path(root: &Path) -> PathBuf {
-    selected_path(root, "active-generation", "Generations")
+    native_snapshot_path(root, "active-generation-v2", "GenerationsV2")
 }
 fn checkpoint(store: &ConfigurationStore, generation: &str) -> BackupSnapshot {
     let preparation = store.prepare_backup(generation).unwrap();
     store.create_backup(generation, &preparation.token).unwrap()
 }
-fn replace_payload(path: &Path, payload: &[u8]) {
-    let checksum = Sha256::digest(payload)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    rusqlite::Connection::open(path)
-        .unwrap()
+
+fn legacy_database(path: &Path, payload: &[u8]) {
+    legacy::create(path, OWNER, &Uuid::new_v4().to_string(), payload)
+        .close()
+        .unwrap();
+}
+
+fn legacy_primary(root: &Path, payload: &[u8]) -> PathBuf {
+    let id = Uuid::new_v4().to_string();
+    fs::write(root.join("store-owner"), OWNER).unwrap();
+    fs::write(root.join("store.lock"), []).unwrap();
+    fs::write(root.join("active-generation"), &id).unwrap();
+    fs::create_dir(root.join("Generations")).unwrap();
+    let path = root.join("Generations").join(format!("{id}.sqlite"));
+    legacy_database(&path, payload);
+    path
+}
+
+fn legacy_backup_path(root: &Path) -> PathBuf {
+    root.join("Backups/snapshot.sqlite")
+}
+
+fn replace_legacy_payload(connection: &Connection, payload: &[u8]) {
+    connection
         .execute(
             "UPDATE store_state SET payload=?1,digest=?2 WHERE id=1",
-            rusqlite::params![payload, checksum],
+            params![payload, legacy::checksum(payload)],
         )
         .unwrap();
 }
 
 #[test]
-fn checkpoints_keep_the_verified_row_without_copying_unused_pages() {
+fn legacy_checkpoint_keeps_the_verified_row_without_copying_unused_pages() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
-    let store = ConfigurationStore::open(Configuration {
-        directory: root.to_owned(),
-        owner: "rotation.tests".into(),
-        maximum_payload_bytes: 1024 * 1024,
-    })
-    .unwrap();
-    let initial = store.save(None, &vec![23; 1024 * 1024]).unwrap();
-    store
-        .save(initial.generation.as_deref(), b"small snapshot")
-        .unwrap();
-    let primary = primary_path(root);
-    let connection = rusqlite::Connection::open(&primary).unwrap();
+    let primary = legacy_primary(root, &vec![23; 1024 * 1024]);
+    let connection = Connection::open(&primary).unwrap();
+    replace_legacy_payload(&connection, b"small snapshot");
     let unused_pages: i64 = connection
         .query_row("PRAGMA freelist_count", [], |row| row.get(0))
         .unwrap();
@@ -77,13 +92,16 @@ fn checkpoints_keep_the_verified_row_without_copying_unused_pages() {
         .unwrap();
     drop(connection);
     let source_bytes = fs::read(&primary).unwrap();
+    let store = open(root);
     let current = store.load().unwrap();
 
     let saved = checkpoint(&store, current.generation.as_deref().unwrap());
     assert_eq!(saved.snapshot, current);
     assert_eq!(store.read_backup().unwrap(), saved);
     assert_eq!(fs::read(&primary).unwrap(), source_bytes);
-    assert!(fs::metadata(backup_path(root)).unwrap().len() < source_bytes.len() as u64);
+    let backup_id = fs::read_to_string(root.join("active-backup")).unwrap();
+    let backup = root.join("Backups").join(format!("{backup_id}.sqlite"));
+    assert!(fs::metadata(backup).unwrap().len() < source_bytes.len() as u64);
 }
 
 #[test]
@@ -229,23 +247,21 @@ fn checkpoint_refresh_preserves_rejected_bytes_and_binds_reconstruction_to_revie
 }
 
 #[test]
-fn absence_is_reviewed_and_appearance_invalidates_it() {
+fn legacy_checkpoint_invalidates_reviewed_absence_and_is_superseded_by_native_checkpoint() {
     let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path().join("store");
-    let store = open(&root);
+    let root = fixture.path();
+    let store = open(root);
     let current = store.save(None, b"current").unwrap();
     let generation = current.generation.as_deref().unwrap();
     let preparation = store.prepare_backup(generation).unwrap();
     assert!(preparation.backup.is_none());
+    assert!(!root.join(BACKUPS).exists());
     assert!(!root.join("Backups").exists());
-    let rival_root = fixture.path().join("rival");
-    let rival = open(&rival_root);
-    let rival_snapshot = rival.save(None, b"new unreviewed backup").unwrap();
-    checkpoint(&rival, rival_snapshot.generation.as_deref().unwrap());
+
     fs::create_dir(root.join("Backups")).unwrap();
-    let path = root.join("Backups/snapshot.sqlite");
-    let raw = fs::read(backup_path(&rival_root)).unwrap();
-    fs::write(&path, &raw).unwrap();
+    let path = legacy_backup_path(root);
+    legacy_database(&path, b"new unreviewed backup");
+    let raw = fs::read(&path).unwrap();
     assert_eq!(
         store
             .create_backup(generation, &preparation.token)
@@ -253,6 +269,32 @@ fn absence_is_reviewed_and_appearance_invalidates_it() {
             .code,
         ErrorCode::BackupChanged
     );
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    assert!(!root.join(BACKUPS).exists());
+
+    let review = store.prepare_backup(generation).unwrap();
+    assert_eq!(
+        review.backup.unwrap().snapshot.payload.as_deref(),
+        Some(b"new unreviewed backup".as_slice())
+    );
+    let native = store.create_backup(generation, &review.token).unwrap();
+    assert_eq!(native.snapshot, current);
+    assert_eq!(store.read_backup().unwrap(), native);
+
+    let selected = backup_path(root);
+    let native_bytes = fs::read(&selected).unwrap();
+    let marker = root.join(BACKUP_SELECTOR);
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(
+        store.read_backup().unwrap_err().code,
+        ErrorCode::InvalidStoredData
+    );
+    fs::write(marker, b"invalid native selector").unwrap();
+    assert_eq!(
+        store.read_backup().unwrap_err().code,
+        ErrorCode::InvalidStoredData
+    );
+    assert_eq!(fs::read(selected).unwrap(), native_bytes);
     assert_eq!(fs::read(path).unwrap(), raw);
 }
 
@@ -312,7 +354,7 @@ fn same_snapshot_rebuild_invalidates_older_rotation_preparation() {
 }
 
 #[test]
-fn backup_family_removal_selector_or_sidecar_change_rejects_rotation() {
+fn native_backup_removal_selector_or_sidecar_change_rejects_rotation() {
     for change in ["removal", "selector", "journal", "wal", "shm"] {
         let fixture = tempfile::tempdir().unwrap();
         let store = open(fixture.path());
@@ -325,7 +367,7 @@ fn backup_family_removal_selector_or_sidecar_change_rejects_rotation() {
         match change {
             "removal" => fs::remove_file(&path).unwrap(),
             "selector" => {
-                fs::write(fixture.path().join("active-backup"), b"invalid selector").unwrap()
+                fs::write(fixture.path().join(BACKUP_SELECTOR), b"invalid selector").unwrap()
             }
             suffix => fs::write(
                 format!("{}-{suffix}", path.display()),
@@ -342,59 +384,69 @@ fn backup_family_removal_selector_or_sidecar_change_rejects_rotation() {
             "{change}"
         );
         assert_eq!(store.load().unwrap(), current);
-        // Revision checking must precede a changed backup's SQLite open/recovery.
+        // Revision checking must precede opening or recovering the changed backup.
         assert!(!fixture.path().join("Recovery").exists());
     }
 }
 
 #[test]
 fn primary_changes_after_review_reject_rotation_without_touching_backup() {
-    for reuse_nonce in [false, true] {
-        let fixture = tempfile::tempdir().unwrap();
-        let store = open(fixture.path());
-        let first = store.save(None, b"old").unwrap();
-        checkpoint(&store, first.generation.as_deref().unwrap());
-        let current = store
-            .save(first.generation.as_deref(), b"reviewed primary")
-            .unwrap();
-        let generation = current.generation.as_deref().unwrap();
-        let preparation = store.prepare_backup(generation).unwrap();
-        let path = backup_path(fixture.path());
-        let raw = fs::read(&path).unwrap();
-        if reuse_nonce {
-            replace_payload(&primary_path(fixture.path()), b"unreviewed primary");
-        } else {
-            store.save(Some(generation), b"unreviewed primary").unwrap();
-        }
-        assert_eq!(
-            store
-                .create_backup(generation, &preparation.token)
-                .unwrap_err()
-                .code,
-            ErrorCode::BackupChanged
-        );
-        assert_eq!(fs::read(path).unwrap(), raw);
-    }
+    let fixture = tempfile::tempdir().unwrap();
+    let store = open(fixture.path());
+    let first = store.save(None, b"old").unwrap();
+    checkpoint(&store, first.generation.as_deref().unwrap());
+    let current = store
+        .save(first.generation.as_deref(), b"reviewed primary")
+        .unwrap();
+    let generation = current.generation.as_deref().unwrap();
+    let preparation = store.prepare_backup(generation).unwrap();
+    let path = backup_path(fixture.path());
+    let raw = fs::read(&path).unwrap();
+    store.save(Some(generation), b"unreviewed primary").unwrap();
+    assert_eq!(
+        store
+            .create_backup(generation, &preparation.token)
+            .unwrap_err()
+            .code,
+        ErrorCode::BackupChanged
+    );
+    assert_eq!(fs::read(path).unwrap(), raw);
 }
 
 #[test]
-fn cached_primary_generation_cannot_prepare_a_changed_valid_digest_payload() {
+fn legacy_payload_change_with_the_same_nonce_invalidates_checkpoint_review_and_generation() {
     let fixture = tempfile::tempdir().unwrap();
-    let store = open(fixture.path());
-    let original = store.save(None, b"host validated primary").unwrap();
-    replace_payload(
-        &primary_path(fixture.path()),
-        b"new valid digest with same stored nonce",
-    );
+    let root = fixture.path();
+    let primary = legacy_primary(root, b"host validated primary");
+    let backup = legacy_backup_path(root);
+    fs::create_dir(backup.parent().unwrap()).unwrap();
+    legacy_database(&backup, b"legacy checkpoint");
+    let raw = fs::read(&backup).unwrap();
+    let store = open(root);
+    let original = store.load().unwrap();
+    let generation = original.generation.as_deref().unwrap();
+    let preparation = store.prepare_backup(generation).unwrap();
+    assert!(preparation.backup.is_some());
+    replace_legacy_payload(&Connection::open(primary).unwrap(), b"new valid digest");
     assert_eq!(
         store
-            .prepare_backup(original.generation.as_deref().unwrap())
+            .create_backup(generation, &preparation.token)
             .unwrap_err()
             .code,
+        ErrorCode::BackupChanged
+    );
+    assert_eq!(
+        store.prepare_backup(generation).unwrap_err().code,
         ErrorCode::Conflict
     );
-    assert_ne!(store.load().unwrap().generation, original.generation);
-    assert!(!fixture.path().join("Backups").exists());
+    let updated = store.load().unwrap();
+    assert_ne!(updated.generation, original.generation);
+    assert_eq!(
+        updated.payload.as_deref(),
+        Some(b"new valid digest".as_slice())
+    );
+    assert_eq!(fs::read(backup).unwrap(), raw);
+    assert!(!root.join(BACKUPS).exists());
 }
 
 #[test]
@@ -479,7 +531,7 @@ fn replaced_backup_type_is_refused_without_overwriting_retained_bytes() {
     let preparation = store.prepare_backup(generation).unwrap();
     let path = backup_path(fixture.path());
     let raw = fs::read(&path).unwrap();
-    let retained = fixture.path().join("retained.sqlite");
+    let retained = fixture.path().join("retained.snapshot");
     fs::rename(&path, &retained).unwrap();
     fs::create_dir(&path).unwrap();
     assert_eq!(
@@ -508,7 +560,7 @@ fn byte_identical_link_target_cannot_bypass_backup_revision_checks() {
     let generation = current.generation.as_deref().unwrap();
     let preparation = store.prepare_backup(generation).unwrap();
     let path = backup_path(fixture.path());
-    let target = fixture.path().join("unmanaged.sqlite");
+    let target = fixture.path().join("unmanaged.snapshot");
     let raw = fs::read(&path).unwrap();
     fs::rename(&path, &target).unwrap();
     symlink(&target, &path).unwrap();
@@ -525,15 +577,19 @@ fn byte_identical_link_target_cannot_bypass_backup_revision_checks() {
 }
 
 #[test]
-fn no_op_requires_unchanged_raw_backup_even_when_payload_and_generation_match() {
+fn legacy_no_op_requires_unchanged_raw_backup_even_when_payload_and_generation_match() {
     let fixture = tempfile::tempdir().unwrap();
-    let store = open(fixture.path());
-    let current = store.save(None, b"same bytes").unwrap();
+    let root = fixture.path();
+    let primary = legacy_primary(root, b"same bytes");
+    let path = legacy_backup_path(root);
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::copy(primary, &path).unwrap();
+    let store = open(root);
+    let current = store.load().unwrap();
     let generation = current.generation.as_deref().unwrap();
-    checkpoint(&store, generation);
     let preparation = store.prepare_backup(generation).unwrap();
-    let path = backup_path(fixture.path());
-    rusqlite::Connection::open(&path)
+    assert_eq!(preparation.backup.unwrap().snapshot, current);
+    Connection::open(&path)
         .unwrap()
         .execute_batch("PRAGMA user_version=99")
         .unwrap();
@@ -604,5 +660,6 @@ fn uninitialized_preparation_and_wrong_tokens_do_not_create_backup_files() {
         store.create_backup("unknown", "wrong").unwrap_err().code,
         ErrorCode::BackupChanged
     );
-    assert!(!fixture.path().join("Backups").exists());
+    assert!(!fixture.path().join(BACKUPS).exists());
+    assert!(!fixture.path().join(BACKUP_SELECTOR).exists());
 }

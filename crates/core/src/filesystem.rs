@@ -13,23 +13,92 @@ use uuid::Uuid;
 pub(crate) const GENERATION_STAGE_PREFIX: &str = ".generation-";
 pub(crate) const GENERATION_STAGE_DATABASE_PREFIX: &str = ".tmp";
 pub(crate) const GENERATION_STAGE_RANDOM_LENGTH: usize = 6;
-pub(crate) const GENERATIONS: &str = "Generations";
-pub(crate) const BACKUPS: &str = "Backups";
-pub(crate) const ACTIVE_GENERATION: &str = "active-generation";
-pub(crate) const ACTIVE_BACKUP: &str = "active-backup";
 pub(crate) const LEGACY_BACKUP_FILE: &str = "snapshot.sqlite";
 pub(crate) const LEGACY_BACKUP_STEM: &str = "snapshot";
 
 const SNAPSHOT_SUFFIX: &str = ".sqlite";
+const NATIVE_SNAPSHOT_SUFFIX: &str = ".snapshot";
 const SIDECAR_SUFFIXES: [&str; 3] = ["-journal", "-wal", "-shm"];
 const SMALL_FILE_LIMIT: usize = 4096;
 
-pub(crate) fn snapshot_filename(stem: &str) -> String {
-    [stem, SNAPSHOT_SUFFIX].concat()
+/// The old names stay reserved so an older process can never select a native file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Layout {
+    Legacy,
+    Native,
 }
 
-pub(crate) fn snapshot_stem(filename: &str) -> Option<&str> {
-    filename.strip_suffix(SNAPSHOT_SUFFIX)
+impl Layout {
+    pub(crate) fn generations(self) -> &'static str {
+        match self {
+            Self::Legacy => "Generations",
+            Self::Native => "GenerationsV2",
+        }
+    }
+
+    pub(crate) fn backups(self) -> &'static str {
+        match self {
+            Self::Legacy => "Backups",
+            Self::Native => "BackupsV2",
+        }
+    }
+
+    pub(crate) fn active_generation(self) -> &'static str {
+        match self {
+            Self::Legacy => "active-generation",
+            Self::Native => "active-generation-v2",
+        }
+    }
+
+    pub(crate) fn active_backup(self) -> &'static str {
+        match self {
+            Self::Legacy => "active-backup",
+            Self::Native => "active-backup-v2",
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Legacy => SNAPSHOT_SUFFIX,
+            Self::Native => NATIVE_SNAPSHOT_SUFFIX,
+        }
+    }
+
+    pub(crate) fn snapshot_filename(self, stem: &str) -> String {
+        [stem, self.suffix()].concat()
+    }
+
+    pub(crate) fn snapshot_stem(self, filename: &str) -> Option<&str> {
+        filename.strip_suffix(self.suffix())
+    }
+}
+
+/// A legacy checkpoint remains reviewable until the first native checkpoint
+/// is published. After that, a lost native selector must not revive stale data.
+pub(crate) fn backup_layout(
+    root: &Path,
+    reservation: Option<&OsStr>,
+    store_layout: Layout,
+) -> Result<Layout, Failure> {
+    if store_layout == Layout::Legacy {
+        return Ok(Layout::Legacy);
+    }
+    for layout in [Layout::Native, Layout::Legacy] {
+        if exists(&root.join(layout.active_backup()))? {
+            return Ok(layout);
+        }
+        let directory = root.join(layout.backups());
+        if exists(&directory)? {
+            existing_directory(&directory)?;
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                if layout != Layout::Native || Some(entry.file_name().as_os_str()) != reservation {
+                    return Ok(layout);
+                }
+            }
+        }
+    }
+    Ok(Layout::Native)
 }
 
 pub(crate) fn private_new_file(path: &Path) -> std::io::Result<File> {
@@ -562,12 +631,16 @@ pub(crate) fn copy_family_into(
 }
 
 pub(crate) fn family_fingerprint(path: &Path) -> Result<[u8; 32], Failure> {
+    let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
+    family_fingerprint_bounded(path, &mut remaining)
+}
+
+fn family_fingerprint_bounded(path: &Path, remaining: &mut u64) -> Result<[u8; 32], Failure> {
     let mut state = Sha256::new();
     state.update(b"configuration-storage-raw-family-v1\0");
     let name = path.file_name().unwrap_or_default().as_encoded_bytes();
     hash_length_prefixed(&mut state, name);
-    let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
-    hash_family(&mut state, path, &mut remaining)?;
+    hash_family(&mut state, path, remaining)?;
     Ok(state.finalize().into())
 }
 
@@ -582,9 +655,10 @@ fn selector_id(bytes: &[u8]) -> Option<&str> {
         .filter(|id| canonical_uuid(id))
 }
 
-fn is_managed_backup_member(name: &str) -> bool {
+fn is_managed_backup_member(name: &str, layout: Layout) -> bool {
     let name = strip_sidecar_suffix(name);
-    name == LEGACY_BACKUP_FILE || snapshot_stem(name).is_some_and(canonical_uuid)
+    (layout == Layout::Legacy && name == LEGACY_BACKUP_FILE)
+        || layout.snapshot_stem(name).is_some_and(canonical_uuid)
 }
 
 /// Bind the selector and the selected family. If selection is ambiguous,
@@ -602,21 +676,25 @@ pub(crate) enum BackupSelection {
     Unselected,
 }
 
-pub(crate) fn backup_fingerprint(
+pub(crate) fn backup_fingerprint_at(
     root: &Path,
     reservation: Option<&OsStr>,
+    layout: Layout,
 ) -> Result<BackupFingerprint, Failure> {
     const MAXIMUM_MANAGED_MEMBERS: usize = 1024;
     let mut state = Sha256::new();
-    state.update(b"configuration-storage-backup-files-v2\0");
+    state.update(match layout {
+        Layout::Legacy => b"configuration-storage-backup-files-v2\0".as_slice(),
+        Layout::Native => b"configuration-storage-native-backup-v1\0".as_slice(),
+    });
     let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
     let marker = hash_file_bounded(
         &mut state,
-        &root.join(ACTIVE_BACKUP),
+        &root.join(layout.active_backup()),
         SMALL_FILE_LIMIT + 1,
         &mut remaining,
     )?;
-    let directory = root.join(BACKUPS);
+    let directory = root.join(layout.backups());
     let exists = exists(&directory)?;
     if exists {
         existing_directory(&directory)?;
@@ -626,7 +704,7 @@ pub(crate) fn backup_fingerprint(
         .and_then(|marker| selector_id(&marker.prefix).map(|name| (name, marker)))
     {
         state.update([1]);
-        let name = snapshot_filename(name);
+        let name = layout.snapshot_filename(name);
         let path = directory.join(&name);
         let present = hash_family(&mut state, &path, &mut remaining)?;
         if present {
@@ -637,7 +715,7 @@ pub(crate) fn backup_fingerprint(
     } else {
         state.update([0]);
         let mut names = BTreeSet::new();
-        let mut legacy_only = true;
+        let mut legacy_only = layout == Layout::Legacy;
         if exists {
             for entry in fs::read_dir(&directory)? {
                 let entry = entry?;
@@ -647,7 +725,10 @@ pub(crate) fn backup_fingerprint(
                     continue;
                 }
                 legacy_only = legacy_only && legacy_backup_layout_member(&entry, &name)?;
-                if name.to_str().is_some_and(is_managed_backup_member) {
+                if name
+                    .to_str()
+                    .is_some_and(|name| is_managed_backup_member(name, layout))
+                {
                     names.insert(name);
                     if names.len() > MAXIMUM_MANAGED_MEMBERS {
                         return Err(Failure::new(ErrorCode::RawRecoveryLimitExceeded));
@@ -693,37 +774,48 @@ pub(crate) fn file_digest(path: &Path) -> Result<Option<[u8; 32]>, Failure> {
 pub(crate) struct SelectionFingerprint {
     pub digest: [u8; 32],
     pub selector_digest: Option<[u8; 32]>,
+    pub family_digest: Option<[u8; 32]>,
 }
 
 /// Hashes bytes without opening SQLite, including corrupt files and explicit absence.
 /// Only a canonical marker can select paths; malformed marker bytes are still bound.
-pub(crate) fn selection_fingerprint(root: &Path) -> Result<SelectionFingerprint, Failure> {
+pub(crate) fn selection_fingerprint_at(
+    root: &Path,
+    layout: Layout,
+) -> Result<SelectionFingerprint, Failure> {
     let mut state = Sha256::new();
-    state.update(b"configuration-storage-selection-v1");
+    state.update(match layout {
+        Layout::Legacy => b"configuration-storage-selection-v1".as_slice(),
+        Layout::Native => b"configuration-storage-native-selection-v1".as_slice(),
+    });
     let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
     let marker = hash_file_bounded(
         &mut state,
-        &root.join(ACTIVE_GENERATION),
+        &root.join(layout.active_generation()),
         SMALL_FILE_LIMIT + 1,
         &mut remaining,
     )?;
-    if let Some(name) = marker
+    let family_digest = if let Some(name) = marker
         .as_ref()
         .and_then(|marker| selector_id(&marker.prefix))
     {
         state.update([1]);
-        let directory = root.join(GENERATIONS);
+        let directory = root.join(layout.generations());
         if exists(&directory)? {
             existing_directory(&directory)?;
         }
-        let selected = directory.join(snapshot_filename(name));
-        hash_family(&mut state, &selected, &mut remaining)?;
+        let selected = directory.join(layout.snapshot_filename(name));
+        let digest = family_fingerprint_bounded(&selected, &mut remaining)?;
+        state.update(digest);
+        Some(digest)
     } else {
         state.update([0]);
-    }
+        None
+    };
     Ok(SelectionFingerprint {
         digest: state.finalize().into(),
         selector_digest: marker.map(|marker| marker.digest),
+        family_digest,
     })
 }
 

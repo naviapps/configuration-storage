@@ -8,18 +8,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const OWNER: &str = "recovery.tests";
+
 fn store(root: &Path) -> ConfigurationStore {
     ConfigurationStore::open(Configuration {
         directory: root.to_path_buf(),
-        owner: "recovery.tests".into(),
+        owner: OWNER.into(),
         maximum_payload_bytes: 4096,
     })
     .unwrap()
 }
 fn selected(root: &Path) -> PathBuf {
-    root.join("Generations").join(format!(
-        "{}.sqlite",
-        fs::read_to_string(root.join("active-generation")).unwrap()
+    root.join("GenerationsV2").join(format!(
+        "{}.snapshot",
+        fs::read_to_string(root.join("active-generation-v2")).unwrap()
     ))
 }
 
@@ -29,7 +31,7 @@ fn family_member(database: &Path, suffix: &str) -> PathBuf {
     path.into()
 }
 
-fn family_bytes(database: &Path) -> [Option<Vec<u8>>; 4] {
+fn legacy_family_bytes(database: &Path) -> [Option<Vec<u8>>; 4] {
     ["", "-journal", "-wal", "-shm"].map(|suffix| match fs::read(family_member(database, suffix)) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
@@ -42,15 +44,14 @@ fn first_save_retries_after_abandoned_private_staging() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("store");
     let writer = store(&root);
-    let stages = root.join("Generations");
+    let stages = root.join("GenerationsV2");
     let empty = stages.join(".generation-AbC123");
     let incomplete = stages.join(".generation-DeF456");
     fs::create_dir_all(&empty).unwrap();
     fs::create_dir(&incomplete).unwrap();
-    let database = incomplete.join(".tmpGhI789");
-    fs::write(&database, b"interrupted database bytes").unwrap();
-    fs::write(family_member(&database, "-journal"), b"unfinished journal").unwrap();
-    let evidence = family_bytes(&database);
+    let snapshot = incomplete.join(".tmpGhI789");
+    fs::write(&snapshot, b"interrupted snapshot bytes").unwrap();
+    let evidence = fs::read(&snapshot).unwrap();
 
     let before = writer.load().unwrap();
     assert_eq!(before.generation, None);
@@ -69,7 +70,7 @@ fn first_save_retries_after_abandoned_private_staging() {
         saved.payload.as_deref(),
         Some(b"first accepted write".as_slice())
     );
-    assert_eq!(family_bytes(&database), evidence);
+    assert_eq!(fs::read(&snapshot).unwrap(), evidence);
     assert_eq!(fs::read_dir(empty).unwrap().count(), 0);
 }
 
@@ -98,7 +99,7 @@ fn first_save_rejects_entries_outside_the_private_staging_layout() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("store");
         let writer = store(&root);
-        let generations = root.join("Generations");
+        let generations = root.join("GenerationsV2");
         for entry in *entries {
             let path = generations.join(entry);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -115,7 +116,7 @@ fn first_save_rejects_entries_outside_the_private_staging_layout() {
             ErrorCode::InvalidStoredData,
             "{entries:?}"
         );
-        assert!(!root.join("active-generation").exists());
+        assert!(!root.join("active-generation-v2").exists());
         for entry in *entries {
             assert_eq!(
                 fs::read(generations.join(entry)).unwrap(),
@@ -138,7 +139,7 @@ fn first_save_rejects_links_in_private_staging() {
         fs::create_dir(&outside).unwrap();
         let evidence = outside.join(".tmpGhI789");
         fs::write(&evidence, b"outside bytes").unwrap();
-        let stage = root.join("Generations/.generation-AbC123");
+        let stage = root.join("GenerationsV2/.generation-AbC123");
         fs::create_dir(stage.parent().unwrap()).unwrap();
         if link_directory {
             symlink(&outside, &stage).unwrap();
@@ -155,7 +156,7 @@ fn first_save_rejects_links_in_private_staging() {
             writer.save(None, b"seed").unwrap_err().code,
             ErrorCode::InvalidStoredData
         );
-        assert!(!root.join("active-generation").exists());
+        assert!(!root.join("active-generation-v2").exists());
         assert_eq!(fs::read(evidence).unwrap(), b"outside bytes");
     }
 }
@@ -166,10 +167,10 @@ fn first_save_requires_explicit_recovery_once_the_generation_is_published() {
     let root = directory.path().join("store");
     let writer = store(&root);
     let saved = writer.save(None, b"published candidate").unwrap();
-    let database = selected(&root);
-    let evidence = family_bytes(&database);
-    fs::remove_file(root.join("active-generation")).unwrap();
-    fs::create_dir(root.join("Generations/.generation-AbC123")).unwrap();
+    let snapshot = selected(&root);
+    let evidence = fs::read(&snapshot).unwrap();
+    fs::remove_file(root.join("active-generation-v2")).unwrap();
+    fs::create_dir(root.join("GenerationsV2/.generation-AbC123")).unwrap();
 
     assert_eq!(
         writer.load().unwrap_err().code,
@@ -190,7 +191,7 @@ fn first_save_requires_explicit_recovery_once_the_generation_is_published() {
     let token = writer.prepare_restore(&payload).unwrap();
     let restored = writer.restore_snapshot(&payload, &token).unwrap();
     assert_eq!(restored.payload, Some(payload));
-    assert_eq!(family_bytes(&database), evidence);
+    assert_eq!(fs::read(&snapshot).unwrap(), evidence);
 }
 
 #[test]
@@ -502,10 +503,10 @@ fn changed_payload_leaves_selection_untouched_and_the_reviewed_bytes_restorable(
     let initial = writer.save(None, b"initial").unwrap();
     let approved: Vec<u8> = (0..=u8::MAX).collect();
     let token = writer.prepare_restore(&approved).unwrap();
-    let selector = root.join("active-generation");
+    let selector = root.join("active-generation-v2");
     let selection = fs::read(&selector).unwrap();
     let primary = selected(&root);
-    let before = family_bytes(&primary);
+    let before = fs::read(&primary).unwrap();
     let mut changed = approved.clone();
     changed[0] ^= 1;
 
@@ -514,15 +515,15 @@ fn changed_payload_leaves_selection_untouched_and_the_reviewed_bytes_restorable(
         ErrorCode::RestoreChanged
     );
     assert_eq!(fs::read(&selector).unwrap(), selection);
-    assert_eq!(family_bytes(&primary), before);
-    assert_eq!(fs::read_dir(root.join("Generations")).unwrap().count(), 1);
+    assert_eq!(fs::read(&primary).unwrap(), before);
+    assert_eq!(fs::read_dir(root.join("GenerationsV2")).unwrap().count(), 1);
     assert_eq!(writer.load().unwrap(), initial);
 
     let restored = writer.restore_snapshot(&approved, &token).unwrap();
     assert_eq!(restored.payload, Some(approved));
     assert!(restored.generation.is_some());
     assert_ne!(restored.generation, initial.generation);
-    assert_eq!(family_bytes(&primary), before);
+    assert_eq!(fs::read(&primary).unwrap(), before);
 }
 
 #[test]
@@ -536,17 +537,17 @@ fn an_intervening_write_requires_review_and_leaves_old_writer_generations_stale(
     let external = store(&root)
         .save(initial.generation.as_deref(), b"external")
         .unwrap();
-    let selector = root.join("active-generation");
+    let selector = root.join("active-generation-v2");
     let selection = fs::read(&selector).unwrap();
     let primary = selected(&root);
-    let before = family_bytes(&primary);
+    let before = fs::read(&primary).unwrap();
 
     assert_eq!(
         writer.restore_snapshot(approved, &token).unwrap_err().code,
         ErrorCode::RestoreChanged
     );
     assert_eq!(fs::read(&selector).unwrap(), selection);
-    assert_eq!(family_bytes(&primary), before);
+    assert_eq!(fs::read(&primary).unwrap(), before);
     assert_eq!(writer.load().unwrap(), external);
     let refreshed = writer.prepare_restore(approved).unwrap();
     assert_ne!(refreshed, token);
@@ -562,7 +563,7 @@ fn an_intervening_write_requires_review_and_leaves_old_writer_generations_stale(
     assert_ne!(restored.generation, initial.generation);
     assert_ne!(restored.generation, external.generation);
     assert_ne!(selected(&root), primary);
-    assert_eq!(family_bytes(&primary), before);
+    assert_eq!(fs::read(&primary).unwrap(), before);
     assert_eq!(
         writer
             .save(external.generation.as_deref(), b"another stale edit")
@@ -601,17 +602,21 @@ fn raw_damage_after_review_is_not_accepted_by_the_old_token() {
 }
 
 #[test]
-fn damaged_selection_journal_changes_invalidate_review_without_touching_the_family() {
+fn a_legacy_journal_change_invalidates_restore_without_mutating_the_family() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("store");
-    let writer = store(&root);
-    let initial = writer.save(None, b"initial").unwrap();
+    let generations = root.join("Generations");
+    fs::create_dir_all(&generations).unwrap();
+    fs::write(root.join("store-owner"), OWNER).unwrap();
+    fs::write(root.join("store.lock"), []).unwrap();
+    let selection = "a908396c-fa79-482a-8b70-65a3d5ea998a";
     let selector = root.join("active-generation");
-    let selection = fs::read(&selector).unwrap();
-    let primary = selected(&root);
-    let journal = family_member(&primary, "-journal");
+    fs::write(&selector, selection).unwrap();
+    let primary = generations.join(format!("{selection}.sqlite"));
     let damaged = [0, 1, 2, 255, 0];
     fs::write(&primary, damaged).unwrap();
+    let writer = store(&root);
+    let journal = family_member(&primary, "-journal");
     assert_eq!(
         writer.load().unwrap_err().code,
         ErrorCode::InvalidStoredData
@@ -619,7 +624,7 @@ fn damaged_selection_journal_changes_invalidate_review_without_touching_the_fami
     // Loading can ask SQLite to inspect its journal. Restore review must read raw bytes.
     let reviewed_journal = [5, 4, 3, 255];
     fs::write(&journal, reviewed_journal).unwrap();
-    let reviewed_family = family_bytes(&primary);
+    let reviewed_family = legacy_family_bytes(&primary);
     assert_eq!(reviewed_family[0].as_deref(), Some(damaged.as_slice()));
     assert_eq!(
         reviewed_family[1].as_deref(),
@@ -627,21 +632,20 @@ fn damaged_selection_journal_changes_invalidate_review_without_touching_the_fami
     );
     let approved = [0, 255, 128, 42];
     let token = writer.prepare_restore(&approved).unwrap();
-    assert_eq!(fs::read(&selector).unwrap(), selection);
-    assert_eq!(family_bytes(&primary), reviewed_family);
+    assert_eq!(fs::read_to_string(&selector).unwrap(), selection);
+    assert_eq!(legacy_family_bytes(&primary), reviewed_family);
 
     let changed_journal = [4, 4, 3, 255];
     fs::write(&journal, changed_journal).unwrap();
     let mut changed_family = reviewed_family;
     changed_family[1] = Some(changed_journal.to_vec());
-    let generations = root.join("Generations");
     let original_entries = fs::read_dir(&generations).unwrap().count();
     assert_eq!(
         writer.restore_snapshot(&approved, &token).unwrap_err().code,
         ErrorCode::RestoreChanged
     );
-    assert_eq!(fs::read(&selector).unwrap(), selection);
-    assert_eq!(family_bytes(&primary), changed_family);
+    assert_eq!(fs::read_to_string(&selector).unwrap(), selection);
+    assert_eq!(legacy_family_bytes(&primary), changed_family);
     assert_eq!(fs::read_dir(generations).unwrap().count(), original_entries);
 
     let refreshed = writer.prepare_restore(&approved).unwrap();
@@ -649,17 +653,10 @@ fn damaged_selection_journal_changes_invalidate_review_without_touching_the_fami
     let restored = writer.restore_snapshot(&approved, &refreshed).unwrap();
     assert_eq!(restored.payload.as_deref(), Some(approved.as_slice()));
     assert!(restored.generation.is_some());
-    assert_ne!(restored.generation, initial.generation);
-    assert_ne!(selected(&root), primary);
-    assert_eq!(family_bytes(&primary), changed_family);
+    assert!(selected(&root).is_file());
+    assert_eq!(fs::read_to_string(&selector).unwrap(), selection);
+    assert_eq!(legacy_family_bytes(&primary), changed_family);
     assert_eq!(store(&root).load().unwrap(), restored);
-    assert_eq!(
-        writer
-            .save(initial.generation.as_deref(), b"stale edit")
-            .unwrap_err()
-            .code,
-        ErrorCode::Conflict
-    );
 }
 
 #[test]
@@ -669,13 +666,13 @@ fn restore_payload_limit_is_checked_before_acquiring_the_root_lock() {
     let approved = b"approved";
     let writer = ConfigurationStore::open(Configuration {
         directory: root.clone(),
-        owner: "recovery.tests".into(),
+        owner: OWNER.into(),
         maximum_payload_bytes: approved.len(),
     })
     .unwrap();
     let initial = writer.save(None, b"initial").unwrap();
     let token = writer.prepare_restore(approved).unwrap();
-    let selector = root.join("active-generation");
+    let selector = root.join("active-generation-v2");
     let original_selector = fs::read(&selector).unwrap();
     let primary = selected(&root);
     let original_primary = fs::read(&primary).unwrap();
@@ -718,10 +715,10 @@ fn uninitialized_restore_creates_one_selected_generation_and_bounds_payloads() {
         writer.prepare_restore(&vec![0; 4097]).unwrap_err().code,
         ErrorCode::InvalidConfiguration
     );
-    assert!(!root.join("Generations").exists());
+    assert!(!root.join("GenerationsV2").exists());
     let token = writer.prepare_restore(&[]).unwrap();
     assert!(writer.load().unwrap().generation.is_none());
     writer.restore_snapshot(&[], &token).unwrap();
     assert_eq!(writer.load().unwrap().payload, Some(vec![]));
-    assert_eq!(fs::read_dir(root.join("Generations")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.join("GenerationsV2")).unwrap().count(), 1);
 }

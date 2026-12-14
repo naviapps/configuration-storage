@@ -1,7 +1,7 @@
 # ConfigurationStorage
 
-Opaque, transactional configuration snapshots for Rust applications, backed by
-bundled SQLite.
+Opaque configuration snapshots for Rust applications, with atomic writes,
+generation checks and verified recovery.
 
 - [Add the Rust dependency](#rust-dependency).
 - [Open and write a store](#explicit-writes).
@@ -19,7 +19,8 @@ revision. Replace `<FULL_PUBLISHED_COMMIT_SHA>` with its full commit SHA.
 configuration-storage = { git = "https://github.com/naviapps/configuration-storage.git", rev = "<FULL_PUBLISHED_COMMIT_SHA>" }
 ```
 
-The crate builds bundled SQLite and needs a C toolchain for its target.
+New stores use a Rust snapshot format. The crate builds bundled SQLite for
+existing stores and needs a target C toolchain.
 
 ## Responsibility
 
@@ -72,6 +73,12 @@ to `save`. Use `None` only to initialize a store. A stale generation reports
 unchanged. The opaque generation binds the stored write UUID, owner and
 verified payload digest. Saving identical bytes with the current generation
 retains it.
+
+For a legacy SQLite store, the first accepted save or approved restore selects a
+native snapshot. A save of identical bytes keeps the editing generation during
+the upgrade. Opening or observing a store leaves its format alone.
+See [storage upgrade](docs/RECOVERY.md#storage-upgrade) for file retention
+and older-writer behavior.
 
 Unreadable, foreign, missing selected or newer-format data requires an
 explicit recovery decision before seeding. Retained generations, backups and
