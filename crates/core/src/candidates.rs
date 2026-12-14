@@ -5,11 +5,11 @@ use crate::{
     SnapshotCandidateSource, SnapshotSummary, SnapshotSummaryPage, database,
     filesystem::{
         self, ACTIVE_BACKUP, ACTIVE_GENERATION, BACKUPS, GENERATIONS, LEGACY_BACKUP_FILE,
+        LEGACY_BACKUP_STEM,
     },
 };
 use std::{collections::BTreeMap, fs, path::Path};
 const BACKUP_PREFIX: &str = "backup:";
-const LEGACY_BACKUP: &str = "snapshot";
 
 impl SnapshotCandidateSource {
     fn directory(self) -> &'static str {
@@ -38,7 +38,7 @@ impl SnapshotCandidateSource {
     }
 
     fn accepts(self, stem: &str) -> bool {
-        filesystem::canonical_uuid(stem) || (self == Self::Backup && stem == LEGACY_BACKUP)
+        filesystem::canonical_uuid(stem) || (self == Self::Backup && stem == LEGACY_BACKUP_STEM)
     }
 }
 
@@ -84,7 +84,7 @@ impl ConfigurationStore {
             if filesystem::exists(&directory.join(LEGACY_BACKUP_FILE))?
                 && filesystem::legacy_backup_only(&directory)?
             {
-                return Ok(Some(source.id(LEGACY_BACKUP)));
+                return Ok(Some(source.id(LEGACY_BACKUP_STEM)));
             }
         }
         Ok(selected)
@@ -132,7 +132,7 @@ impl ConfigurationStore {
                     continue;
                 }
                 let name = entry.file_name();
-                let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".sqlite")) else {
+                let Some(stem) = name.to_str().and_then(filesystem::snapshot_stem) else {
                     continue;
                 };
                 if !source.accepts(stem) {
@@ -267,7 +267,7 @@ impl ConfigurationStore {
         stem: &str,
     ) -> Result<(Snapshot, f64), Failure> {
         let directory = self.root().join(source.directory());
-        let path = directory.join(format!("{stem}.sqlite"));
+        let path = directory.join(filesystem::snapshot_filename(stem));
         let mut identity = None;
         let result = (|| {
             if !filesystem::exists(&directory)? {

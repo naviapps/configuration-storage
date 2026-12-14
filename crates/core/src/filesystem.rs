@@ -18,8 +18,19 @@ pub(crate) const BACKUPS: &str = "Backups";
 pub(crate) const ACTIVE_GENERATION: &str = "active-generation";
 pub(crate) const ACTIVE_BACKUP: &str = "active-backup";
 pub(crate) const LEGACY_BACKUP_FILE: &str = "snapshot.sqlite";
+pub(crate) const LEGACY_BACKUP_STEM: &str = "snapshot";
 
+const SNAPSHOT_SUFFIX: &str = ".sqlite";
 const SIDECAR_SUFFIXES: [&str; 3] = ["-journal", "-wal", "-shm"];
+const SMALL_FILE_LIMIT: usize = 4096;
+
+pub(crate) fn snapshot_filename(stem: &str) -> String {
+    [stem, SNAPSHOT_SUFFIX].concat()
+}
+
+pub(crate) fn snapshot_stem(filename: &str) -> Option<&str> {
+    filename.strip_suffix(SNAPSHOT_SUFFIX)
+}
 
 pub(crate) fn private_new_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
@@ -283,8 +294,10 @@ pub(crate) fn family_member(path: &Path, suffix: &str) -> PathBuf {
 }
 pub(crate) fn small_file(path: &Path) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();
-    open_regular(path)?.take(4097).read_to_end(&mut bytes)?;
-    if bytes.len() > 4096 {
+    open_regular(path)?
+        .take((SMALL_FILE_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > SMALL_FILE_LIMIT {
         return Err(Failure::new(ErrorCode::InvalidStoredData));
     }
     Ok(bytes)
@@ -497,9 +510,7 @@ pub(crate) fn check_raw_family_size(path: &Path) -> Result<(), Failure> {
     for member in family_paths(path) {
         match fs::symlink_metadata(member) {
             Ok(metadata) if metadata.is_file() => {
-                remaining = remaining
-                    .checked_sub(metadata.len())
-                    .ok_or_else(|| Failure::new(ErrorCode::RawRecoveryLimitExceeded))?;
+                consume_raw_bytes(&mut remaining, metadata.len())?
             }
             Ok(_) => return Err(Failure::new(ErrorCode::InvalidStoredData)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -533,26 +544,18 @@ pub(crate) fn copy_family_into(
     let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
     let mut main = None;
     for source in family_paths(path) {
-        if exists(&source)? {
-            let input = source_file(&source)?;
-            let metadata = input.metadata()?;
-            if metadata.len() > remaining {
-                return Err(Failure::new(ErrorCode::RawRecoveryLimitExceeded));
-            }
-            if source == path {
-                main = Some(metadata);
-            }
-            let mut input = input.take(remaining.saturating_add(1));
-            let target = directory.join(source.file_name().unwrap());
-            let mut output = private_new_file(&target)?;
-            let copied = std::io::copy(&mut input, &mut output)?;
-            if copied > remaining {
-                return Err(Failure::new(ErrorCode::RawRecoveryLimitExceeded));
-            }
-            remaining -= copied;
-            if durable {
-                output.sync_all()?;
-            }
+        let Some((input, metadata)) = open_bounded_source(&source, remaining)? else {
+            continue;
+        };
+        if source == path {
+            main = Some(metadata);
+        }
+        let mut input = input.take(remaining.saturating_add(1));
+        let target = directory.join(source.file_name().unwrap());
+        let mut output = private_new_file(&target)?;
+        consume_raw_bytes(&mut remaining, std::io::copy(&mut input, &mut output)?)?;
+        if durable {
+            output.sync_all()?;
         }
     }
     Ok(main)
@@ -581,7 +584,7 @@ fn selector_id(bytes: &[u8]) -> Option<&str> {
 
 fn is_managed_backup_member(name: &str) -> bool {
     let name = strip_sidecar_suffix(name);
-    name == LEGACY_BACKUP_FILE || name.strip_suffix(".sqlite").is_some_and(canonical_uuid)
+    name == LEGACY_BACKUP_FILE || snapshot_stem(name).is_some_and(canonical_uuid)
 }
 
 /// Bind the selector and the selected family. If selection is ambiguous,
@@ -607,7 +610,12 @@ pub(crate) fn backup_fingerprint(
     let mut state = Sha256::new();
     state.update(b"configuration-storage-backup-files-v2\0");
     let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
-    let marker = hash_file_bounded(&mut state, &root.join(ACTIVE_BACKUP), 4097, &mut remaining)?;
+    let marker = hash_file_bounded(
+        &mut state,
+        &root.join(ACTIVE_BACKUP),
+        SMALL_FILE_LIMIT + 1,
+        &mut remaining,
+    )?;
     let directory = root.join(BACKUPS);
     let exists = exists(&directory)?;
     if exists {
@@ -618,7 +626,7 @@ pub(crate) fn backup_fingerprint(
         .and_then(|marker| selector_id(&marker.prefix).map(|name| (name, marker)))
     {
         state.update([1]);
-        let name = format!("{name}.sqlite");
+        let name = snapshot_filename(name);
         let path = directory.join(&name);
         let present = hash_family(&mut state, &path, &mut remaining)?;
         if present {
@@ -696,7 +704,7 @@ pub(crate) fn selection_fingerprint(root: &Path) -> Result<SelectionFingerprint,
     let marker = hash_file_bounded(
         &mut state,
         &root.join(ACTIVE_GENERATION),
-        4097,
+        SMALL_FILE_LIMIT + 1,
         &mut remaining,
     )?;
     if let Some(name) = marker
@@ -708,7 +716,7 @@ pub(crate) fn selection_fingerprint(root: &Path) -> Result<SelectionFingerprint,
         if exists(&directory)? {
             existing_directory(&directory)?;
         }
-        let selected = directory.join(format!("{name}.sqlite"));
+        let selected = directory.join(snapshot_filename(name));
         hash_family(&mut state, &selected, &mut remaining)?;
     } else {
         state.update([0]);
@@ -719,16 +727,34 @@ pub(crate) fn selection_fingerprint(root: &Path) -> Result<SelectionFingerprint,
     })
 }
 
-/// A path disappearing after its presence was observed is a changing source,
-/// not an unrelated I/O failure. The candidate facade further identifies main-file loss.
-fn source_file(path: &Path) -> Result<File, Failure> {
-    open_regular_with(path, |error| {
+/// Open an observed source without following links and reject an oversized member
+/// before reading it. Loss after the presence check is a change to the source.
+fn open_bounded_source(
+    path: &Path,
+    remaining: u64,
+) -> Result<Option<(File, fs::Metadata)>, Failure> {
+    if !exists(path)? {
+        return Ok(None);
+    }
+    let file = open_regular_with(path, |error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Failure::new(ErrorCode::Busy)
         } else {
             error.into()
         }
-    })
+    })?;
+    let metadata = file.metadata()?;
+    if metadata.len() > remaining {
+        return Err(Failure::new(ErrorCode::RawRecoveryLimitExceeded));
+    }
+    Ok(Some((file, metadata)))
+}
+
+fn consume_raw_bytes(remaining: &mut u64, count: u64) -> Result<(), Failure> {
+    *remaining = remaining
+        .checked_sub(count)
+        .ok_or_else(|| Failure::new(ErrorCode::RawRecoveryLimitExceeded))?;
+    Ok(())
 }
 
 struct HashedFile {
@@ -751,15 +777,11 @@ fn hash_file_bounded(
     prefix_limit: usize,
     remaining: &mut u64,
 ) -> Result<Option<HashedFile>, Failure> {
-    if !exists(path)? {
+    let Some((mut file, _)) = open_bounded_source(path, *remaining)? else {
         state.update([0]);
         return Ok(None);
-    }
+    };
     state.update([1]);
-    let mut file = source_file(path)?;
-    if file.metadata()?.len() > *remaining {
-        return Err(Failure::new(ErrorCode::RawRecoveryLimitExceeded));
-    }
     let mut digest = Sha256::new();
     let mut prefix = Vec::new();
     let mut buffer = [0; 64 * 1024];
@@ -769,10 +791,7 @@ fn hash_file_bounded(
         if count == 0 {
             break;
         }
-        if count as u64 > *remaining {
-            return Err(Failure::new(ErrorCode::RawRecoveryLimitExceeded));
-        }
-        *remaining -= count as u64;
+        consume_raw_bytes(remaining, count as u64)?;
         digest.update(&buffer[..count]);
         let retain = count.min(prefix_limit - prefix.len());
         prefix.extend_from_slice(&buffer[..retain]);

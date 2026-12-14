@@ -885,6 +885,44 @@ fn desktop_metadata_does_not_disambiguate_an_orphaned_versioned_family() {
 }
 
 #[test]
+fn candidate_metadata_distinguishes_dangling_and_invalid_backup_selectors() {
+    for (marker, is_selected) in [
+        (
+            b"00000000-0000-0000-0000-000000000000".as_slice(),
+            Some(false),
+        ),
+        (b"\xff".as_slice(), None),
+    ] {
+        let (directory, store) = setup();
+        let root = directory.path();
+        let saved = store.save(None, b"verified checkpoint").unwrap();
+        checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+        let selector = root.join("active-backup");
+        fs::write(&selector, marker).unwrap();
+
+        let page = store
+            .list_snapshot_candidates(64, None, Some(SnapshotCandidateSource::Backup))
+            .unwrap();
+        let [reference] = page.candidates.as_slice() else {
+            panic!("expected the retained checkpoint");
+        };
+        assert_eq!(reference.is_selected, is_selected);
+        let retained = store.read_snapshot_candidate(&reference.id).unwrap();
+        assert_eq!(retained.snapshot, saved);
+        assert_eq!(retained.is_selected, is_selected);
+        assert!(!root.join("Recovery").exists());
+
+        let rejected = failure(store.read_backup());
+        assert_eq!(rejected.code, ErrorCode::InvalidStoredData);
+        assert_eq!(
+            fs::read(rejected.recovery_directory.unwrap().join("active-backup")).unwrap(),
+            marker
+        );
+        assert_eq!(fs::read(selector).unwrap(), marker);
+    }
+}
+
+#[test]
 fn legacy_fixed_checkpoint_remains_readable_and_is_retained_during_reconstruction() {
     let (dir, store) = setup();
     let saved = store.save(None, b"legacy checkpoint").unwrap();

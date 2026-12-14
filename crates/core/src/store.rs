@@ -193,7 +193,7 @@ impl ConfigurationStore {
         reservation: Option<&OsStr>,
     ) -> Result<Option<PathBuf>, Failure> {
         let marker = self.root().join(ACTIVE_GENERATION);
-        let Some(filename) = filesystem::read_selector(&marker, |id| format!("{id}.sqlite"))?
+        let Some(filename) = filesystem::read_selector(&marker, filesystem::snapshot_filename)?
         else {
             if filesystem::exists(&self.root().join(ACTIVE_BACKUP))? {
                 return Err(Failure::new(ErrorCode::InvalidStoredData));
@@ -360,7 +360,7 @@ impl ConfigurationStore {
         }
         let marker = root.join(ACTIVE_BACKUP);
         let filename =
-            filesystem::read_selector(&marker, |id| format!("{id}.sqlite")).map_err(|error| {
+            filesystem::read_selector(&marker, filesystem::snapshot_filename).map_err(|error| {
                 if error.code == ErrorCode::InvalidStoredData {
                     self.invalid_backup_selection_at(root)
                 } else {
@@ -966,7 +966,7 @@ impl ConfigurationStore {
     ) -> Result<T, Failure> {
         let digest = filesystem::file_digest(&temporary)?.ok_or_else(|| Failure::new(changed))?;
         let id = Uuid::new_v4().to_string();
-        let filename = format!("{id}.sqlite");
+        let filename = filesystem::snapshot_filename(&id);
         let candidate = directory.join(&filename);
         let staged_selector = filesystem::staged_file(selector, id.as_bytes())?.into_temp_path();
         filesystem::persist_new(temporary, &candidate)?;
