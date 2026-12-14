@@ -3,6 +3,7 @@ use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
+    BeforeOwnedLock,
     PreparationAdmitted,
     RotationAdmitted,
     CapturePathResolved,
@@ -46,6 +47,40 @@ fn open_store(directory: impl Into<PathBuf>, owner: &str) -> ConfigurationStore 
         maximum_payload_bytes: 1024,
     })
     .unwrap()
+}
+
+#[test]
+fn writer_rechecks_ownership_under_the_lease_before_running_its_precondition() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = open_store(directory.path(), "writer.tests");
+    let saved = store.save(None, b"original data").unwrap();
+    let marker = store.root().join(ACTIVE_GENERATION);
+    let selection = fs::read(&marker).unwrap();
+    let path = store.selected().unwrap().unwrap();
+    let original = fs::read(&path).unwrap();
+    let root = store.root().to_path_buf();
+    PHASE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |phase| {
+            if phase == Phase::BeforeOwnedLock {
+                let _competing = filesystem::existing_lock(&root).unwrap();
+                fs::write(root.join("store-owner"), b"new.owner").unwrap();
+            }
+        }));
+    });
+    let clear = ClearPhaseHook;
+    let result = store.save_generation_checked(
+        saved.generation.as_deref(),
+        b"stale write",
+        || -> Result<(), Failure> { panic!("stale owner's precondition ran") },
+    );
+    drop(clear);
+    assert_eq!(result.unwrap_err().code, ErrorCode::OwnerMismatch);
+    assert_eq!(
+        fs::read(store.root().join("store-owner")).unwrap(),
+        b"new.owner"
+    );
+    assert_eq!(fs::read(marker).unwrap(), selection);
+    assert_eq!(fs::read(path).unwrap(), original);
 }
 
 #[test]
@@ -792,7 +827,7 @@ fn backup_rotation_rejects_staged_destination_aba_without_overwriting_unreviewed
             external
                 .execute(
                     "UPDATE store_state SET payload=?1,digest=?2 WHERE id=1",
-                    rusqlite::params![payload_b, database::digest(payload_b)],
+                    rusqlite::params![payload_b, crate::snapshot::payload_digest(payload_b)],
                 )
                 .unwrap();
             drop(external);
@@ -869,7 +904,7 @@ fn backup_preparation_rejects_staged_aba_between_revision_and_capture() {
     external
         .execute(
             "UPDATE store_state SET payload=?1,digest=?2 WHERE id=1",
-            rusqlite::params![payload_b, database::digest(payload_b)],
+            rusqlite::params![payload_b, crate::snapshot::payload_digest(payload_b)],
         )
         .unwrap();
     drop(external);

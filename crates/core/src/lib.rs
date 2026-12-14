@@ -3,6 +3,7 @@ mod candidates;
 mod database;
 mod filesystem;
 mod recovery;
+mod snapshot;
 pub use recovery::{
     RecoveryCopy, read_recovery_copy, validate_recovery_copy_configuration, write_recovery_copy,
 };
@@ -115,6 +116,7 @@ pub struct Snapshot {
     pub generation: Option<String>,
     pub payload: Option<Vec<u8>>,
 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackupSnapshot {
     pub snapshot: Snapshot,

@@ -1,12 +1,13 @@
 use crate::{
     BackupPreparation, BackupSnapshot, Configuration, ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES,
     Snapshot,
-    database::{self, SnapshotRead, VerifiedRow, VerifiedSnapshot},
+    database::{self, SnapshotRead},
     digest_hex,
     filesystem::{
         self, ACTIVE_BACKUP, ACTIVE_GENERATION, BACKUPS, GENERATIONS, LEGACY_BACKUP_FILE,
     },
     hash_length_prefixed,
+    snapshot::VerifiedSnapshot,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -183,7 +184,11 @@ impl ConfigurationStore {
         {
             return Err(Failure::new(ErrorCode::OwnerMismatch));
         }
-        filesystem::lock(self.root())
+        #[cfg(test)]
+        tests::phase(tests::Phase::BeforeOwnedLock);
+        let lease = filesystem::lock(self.root())?;
+        self.require_existing_owner()?;
+        Ok(lease)
     }
     fn selected(&self) -> Result<Option<PathBuf>, Failure> {
         self.selected_excluding_reservation(None)
@@ -290,7 +295,7 @@ impl ConfigurationStore {
         payload: &[u8],
     ) -> Result<Snapshot, Failure> {
         let generation = self.save_generation(expected_generation, payload)?;
-        Ok(database::snapshot(generation, payload))
+        Ok(Snapshot::initialized(generation, payload))
     }
 
     /// Atomically save bytes and return the committed generation to the caller.
@@ -482,7 +487,7 @@ impl ConfigurationStore {
         let _lease = self.lock()?;
         let (snapshot, modified_at, revision) = self
             .read_backup_projected(None, |generation, payload, _, _| {
-                database::snapshot(generation, payload)
+                Snapshot::initialized(generation, payload)
             })?;
         Ok(self.backup_snapshot(snapshot, modified_at, &revision))
     }
@@ -543,7 +548,7 @@ impl ConfigurationStore {
         #[cfg(test)]
         tests::phase(tests::Phase::PreparationAdmitted);
         let captured = self.capture_backup_locked(&revision, None, |generation, payload, _| {
-            database::snapshot(generation, payload)
+            Snapshot::initialized(generation, payload)
         });
         if captured.is_ok() {
             self.require_backup_revision(&revision, None)?;
@@ -665,7 +670,7 @@ impl ConfigurationStore {
     fn backup_source<T>(
         &self,
         expected_generation: &str,
-        project: impl FnOnce(VerifiedRow<'_>) -> T,
+        project: impl FnOnce(VerifiedSnapshot<&[u8]>) -> T,
     ) -> Result<T, Failure> {
         let source = self
             .selected()?
@@ -879,7 +884,7 @@ impl ConfigurationStore {
             ErrorCode::RestoreChanged,
             validate,
         )?;
-        Ok(database::snapshot(generation, payload))
+        Ok(Snapshot::initialized(generation, payload))
     }
     fn restore_payload_locked(
         &self,

@@ -1,6 +1,8 @@
-use crate::{Configuration, ErrorCode, Failure, Snapshot, digest_hex, hash_length_prefixed};
+use crate::{
+    Configuration, ErrorCode, Failure, Snapshot,
+    snapshot::{VerifiedSnapshot, editing_generation, payload_digest},
+};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params, types::ValueRef};
-use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -9,19 +11,6 @@ use std::{
 use uuid::Uuid;
 
 const STORE_SCHEMA: &str = "CREATE TABLE store_state (id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, generation TEXT NOT NULL, payload BLOB NOT NULL, digest TEXT NOT NULL)";
-
-pub(crate) fn digest(data: &[u8]) -> String {
-    digest_hex(Sha256::digest(data).into())
-}
-/// Opaque editing identity, bound to both the stored write nonce and verified bytes.
-fn generation(owner: &str, nonce: &str, checksum: &str) -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"configuration-storage:generation:v1\0");
-    for part in [owner, nonce, checksum] {
-        hash_length_prefixed(&mut hash, part.as_bytes());
-    }
-    digest_hex(hash.finalize().into())
-}
 
 /// This store uses single-database transactions. A rollback journal that names
 /// a super-journal can make SQLite open or delete files outside the managed family.
@@ -144,12 +133,12 @@ fn write(
     payload: &[u8],
 ) -> Result<String, Failure> {
     let nonce = Uuid::new_v4().to_string();
-    let checksum = digest(payload);
+    let checksum = payload_digest(payload);
     let changed = write_row(transaction, configuration, payload, &nonce, &checksum)?;
     accepted_write(
         transaction,
         configuration,
-        &generation(&configuration.owner, &nonce, &checksum),
+        &editing_generation(&configuration.owner, &nonce, &checksum),
         payload,
         &checksum,
         changed,
@@ -199,18 +188,11 @@ pub(crate) fn accepted_write(
     )
 }
 
-pub(crate) fn snapshot(generation: String, payload: &[u8]) -> Snapshot {
-    Snapshot {
-        generation: Some(generation),
-        payload: Some(payload.to_vec()),
-    }
-}
-
 fn read<T, V>(
     connection: &Connection,
     configuration: &Configuration,
     verify_payload: impl FnOnce(&[u8], &str) -> Option<V>,
-    project: impl FnOnce(VerifiedRow<'_>, V) -> Result<T, Failure>,
+    project: impl FnOnce(VerifiedSnapshot<&[u8]>, V) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     if connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 1 {
         return Err(Failure::new(ErrorCode::UnsupportedFormatVersion));
@@ -265,8 +247,8 @@ fn read<T, V>(
     let verified = verify_payload(payload, &checksum)
         .ok_or_else(|| Failure::new(ErrorCode::InvalidStoredData))?;
     project(
-        VerifiedRow {
-            generation: generation(&configuration.owner, &nonce, &checksum),
+        VerifiedSnapshot {
+            generation: editing_generation(&configuration.owner, &nonce, &checksum),
             payload,
             nonce,
             checksum,
@@ -276,42 +258,7 @@ fn read<T, V>(
 }
 
 fn verify_checksum(payload: &[u8], checksum: &str) -> bool {
-    digest(payload) == checksum
-}
-
-pub(crate) struct VerifiedRow<'a> {
-    pub generation: String,
-    pub payload: &'a [u8],
-    nonce: String,
-    checksum: String,
-}
-
-impl VerifiedRow<'_> {
-    pub(crate) fn into_owned(self) -> VerifiedSnapshot {
-        VerifiedSnapshot {
-            generation: self.generation,
-            payload: self.payload.to_vec(),
-            nonce: self.nonce,
-            checksum: self.checksum,
-        }
-    }
-}
-
-/// The exact initialized primary row verified before preparing a checkpoint.
-pub(crate) struct VerifiedSnapshot {
-    generation: String,
-    payload: Vec<u8>,
-    nonce: String,
-    checksum: String,
-}
-
-impl VerifiedSnapshot {
-    pub(crate) fn into_snapshot(self) -> Snapshot {
-        Snapshot {
-            generation: Some(self.generation),
-            payload: Some(self.payload),
-        }
-    }
+    payload_digest(payload) == checksum
 }
 
 pub(crate) enum SnapshotRead<'a> {
@@ -327,9 +274,7 @@ pub(crate) fn read_snapshot(
     configuration: &Configuration,
     mode: SnapshotRead<'_>,
 ) -> Result<Snapshot, Failure> {
-    with_snapshot(path, configuration, mode, |row, _| {
-        Ok(snapshot(row.generation, row.payload))
-    })
+    with_snapshot(path, configuration, mode, |row, _| Ok(row.into_snapshot()))
 }
 
 /// Project verified bytes while SQLite still owns them.
@@ -337,7 +282,7 @@ pub(crate) fn with_snapshot<T>(
     path: &Path,
     configuration: &Configuration,
     mode: SnapshotRead<'_>,
-    project: impl FnOnce(VerifiedRow<'_>, bool) -> Result<T, Failure>,
+    project: impl FnOnce(VerifiedSnapshot<&[u8]>, bool) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     let mut connection = open(
         path,

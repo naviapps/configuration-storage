@@ -63,6 +63,7 @@ fn explicit_restoration_retains_original_primary_selectors_for_both_restore_path
     for from_backup in [false, true] {
         for marker in [
             b"damaged-selector".as_slice(),
+            b"v2:11111111-1111-4111-8111-111111111111",
             &[0xff, 0],
             &vec![b'x'; 4097],
         ] {
@@ -72,6 +73,10 @@ fn explicit_restoration_retains_original_primary_selectors_for_both_restore_path
             let primary = selected(directory.path());
             let original = fs::read(&primary).unwrap();
             fs::write(directory.path().join("active-generation"), marker).unwrap();
+            assert_eq!(
+                failure(store.save(initial.generation.as_deref(), b"stale save")).code,
+                ErrorCode::InvalidStoredData
+            );
             let restored = if from_backup {
                 let backup = store.read_backup().unwrap();
                 store.restore_backup(&backup.token).unwrap()
@@ -140,7 +145,7 @@ fn replace_payload_without_advancing_nonce(root: &Path, payload: &[u8]) {
     connection
         .execute(
             "UPDATE store_state SET payload=?1,digest=?2 WHERE id=1",
-            rusqlite::params![payload, database::digest(payload)],
+            rusqlite::params![payload, snapshot::payload_digest(payload)],
         )
         .unwrap();
 }
@@ -1002,7 +1007,7 @@ fn verified_rows_require_unique_ownership_and_bounded_blob_payloads() {
     connection
         .execute(
             "UPDATE store_state SET owner='foreign', payload=?1, digest=?2",
-            rusqlite::params![oversized, database::digest(&oversized)],
+            rusqlite::params![oversized, snapshot::payload_digest(&oversized)],
         )
         .unwrap();
     connection
@@ -1538,7 +1543,7 @@ fn accepted_writes_require_one_row_and_the_actual_expected_snapshot() {
     let mut connection = database::open(&path, true).unwrap();
     let transaction = connection.transaction().unwrap();
     let generation = saved.generation.as_deref().unwrap();
-    let checksum = database::digest(b"retain");
+    let checksum = snapshot::payload_digest(b"retain");
     for (id, expected_generation, expected_payload, expected_checksum) in [
         (2, generation, b"retain".as_slice(), checksum.as_str()),
         (1, generation, b"different".as_slice(), checksum.as_str()),
