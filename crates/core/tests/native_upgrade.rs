@@ -2,9 +2,9 @@
 #[path = "fixtures/legacy.rs"]
 mod legacy;
 
-#[cfg(feature = "legacy-sqlite")]
-use configuration_storage::ErrorCode;
 use configuration_storage::{Configuration, ConfigurationStore};
+#[cfg(feature = "legacy-sqlite")]
+use configuration_storage::{ErrorCode, Failure};
 #[cfg(feature = "legacy-sqlite")]
 use rusqlite::Connection;
 use std::{
@@ -151,7 +151,7 @@ fn new_writes_and_checkpoints_select_native_snapshots() {
 
 #[cfg(feature = "legacy-sqlite")]
 #[test]
-fn first_checkpoint_upgrades_to_native_without_writing_legacy_files() {
+fn ordinary_checkpoint_rotation_requires_explicit_migration() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let primary = legacy_root(root);
@@ -172,8 +172,38 @@ fn first_checkpoint_upgrades_to_native_without_writing_legacy_files() {
     let generation = original.generation.as_deref().unwrap();
     let review = store.prepare_backup(generation).unwrap();
     assert_eq!(review.backup.unwrap(), old_backup);
+    assert_eq!(
+        store
+            .create_backup(generation, &review.token)
+            .unwrap_err()
+            .code,
+        ErrorCode::LegacyMigrationRequired
+    );
+    let refresh = store.refresh_checkpoint(generation, |_| -> Result<_, Failure> {
+        panic!("ordinary refresh must not review a legacy checkpoint for replacement");
+    });
+    assert_eq!(
+        refresh.unwrap_err().code,
+        ErrorCode::LegacyMigrationRequired
+    );
     assert_upgrade_has_not_started(root);
+    assert_family_unchanged(&primary, &primary_family);
+    assert_family_unchanged(&backup, &backup_family);
 
+    fs::write(&primary, b"damaged legacy SQLite primary").unwrap();
+    let refresh = store.refresh_checkpoint(generation, |_| -> Result<_, Failure> {
+        panic!("ordinary refresh must not open a damaged legacy primary");
+    });
+    assert_eq!(
+        refresh.unwrap_err().code,
+        ErrorCode::LegacyMigrationRequired
+    );
+    assert!(!root.join("Recovery").exists());
+    write_family(&primary, &primary_family);
+
+    store.migrate_legacy().unwrap();
+    assert_eq!(store.read_backup().unwrap().snapshot, old_backup.snapshot);
+    let review = store.prepare_backup(generation).unwrap();
     let checkpoint = store.create_backup(generation, &review.token).unwrap();
     assert_eq!(checkpoint.snapshot, original);
     assert_eq!(store.load().unwrap(), original);
@@ -243,7 +273,7 @@ fn wal_upgrade_keeps_the_sqlite_family_and_legacy_backup_intact() {
             .save(Some(&"0".repeat(64)), b"wrong generation")
             .unwrap_err()
             .code,
-        ErrorCode::Conflict
+        ErrorCode::LegacyMigrationRequired
     );
     let legacy_lease = fs::OpenOptions::new()
         .read(true)
@@ -260,6 +290,8 @@ fn wal_upgrade_keeps_the_sqlite_family_and_legacy_backup_intact() {
     assert_family_unchanged(&database, &original);
     assert_family_unchanged(&backup_path, &backup_family);
 
+    writer.migrate_legacy().unwrap();
+    assert_eq!(writer.load().unwrap(), loaded);
     let saved = writer
         .save(Some(old_generation), b"first native edit")
         .unwrap();
@@ -269,7 +301,6 @@ fn wal_upgrade_keeps_the_sqlite_family_and_legacy_backup_intact() {
         format!("v2:{OWNER}").as_bytes()
     );
     let native = selected_native(root, "active-generation-v2", "GenerationsV2");
-    assert!(!root.join("active-backup-v2").exists());
     assert_eq!(writer.read_backup().unwrap().snapshot, old_backup);
     assert_eq!(
         stale

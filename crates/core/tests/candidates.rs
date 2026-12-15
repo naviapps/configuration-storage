@@ -171,7 +171,7 @@ fn live_and_copied_super_journal_references_are_refused_without_changing_evidenc
                 .save(saved.generation.as_deref(), b"new edit")
                 .unwrap_err()
                 .code,
-            ErrorCode::InvalidStoredData
+            ErrorCode::LegacyMigrationRequired
         );
         unchanged(&original);
         assert_eq!(fs::read(&external).unwrap(), external_bytes);
@@ -941,6 +941,7 @@ fn fixed_name_backup_remains_inspectable_after_rebuild_and_selector_damage() {
 
     let root = tempfile::tempdir().unwrap();
     let (writer, id, saved) = legacy_fixture(root.path(), b"legacy bytes");
+    writer.migrate_legacy().unwrap();
     let marker = root.path().join("active-backup-v2");
     let directory = root.path().join("Backups");
     fs::create_dir(&directory).unwrap();
@@ -1027,6 +1028,7 @@ fn migration_exposes_verified_history_through_one_ordered_cursor() {
     );
     fs::remove_file(premature_path).unwrap();
 
+    writer.migrate_legacy().unwrap();
     let newer = writer.save(Some(old_generation), b"native edit").unwrap();
     let first = writer
         .list_snapshot_candidates(1, None, Some(Generation))

@@ -77,11 +77,12 @@ unchanged. The opaque generation binds the stored write UUID, owner and
 verified payload digest. Saving identical bytes with the current generation
 retains it.
 
-With `legacy-sqlite` enabled, the first accepted save, approved restore, or
-checkpoint write selects a native snapshot. Saving identical bytes or converting
-for a checkpoint keeps the editing generation. Opening or observing a store
-leaves its format alone. The default build reports `LegacyMigrationRequired`
-when opening a legacy store or reviewing a legacy checkpoint.
+Ordinary saves and checkpoint rotation require native storage. A legacy primary
+must be converted before saving. A legacy checkpoint can still be read with
+`legacy-sqlite` enabled, and must be migrated or recovered before rotation.
+Explicit migration preserves the editing generation. The default build reports
+`LegacyMigrationRequired` when opening a legacy store or reviewing a legacy
+checkpoint.
 See [storage upgrade](docs/RECOVERY.md#storage-upgrade) for file retention
 and older-writer behavior.
 

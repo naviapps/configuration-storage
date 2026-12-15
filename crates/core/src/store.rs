@@ -40,6 +40,23 @@ enum BackupPurpose {
     Rebuild,
 }
 
+#[derive(Clone, Copy)]
+enum CheckpointAdmission {
+    AllowLegacy,
+    NativeOnly,
+}
+
+impl CheckpointAdmission {
+    fn check(self, primary: Layout, backup: Layout) -> Result<(), Failure> {
+        if matches!(self, Self::NativeOnly)
+            && (primary != Layout::Native || backup != Layout::Native)
+        {
+            return Err(Failure::new(ErrorCode::LegacyMigrationRequired));
+        }
+        Ok(())
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct BackupRevision {
     primary_layout: Layout,
@@ -334,6 +351,7 @@ impl ConfigurationStore {
     }
 
     /// Atomically save bytes and return the committed generation to the caller.
+    /// A legacy store requires explicit migration before saving.
     pub fn save_generation(
         &self,
         expected_generation: Option<&str>,
@@ -370,34 +388,22 @@ impl ConfigurationStore {
     }
 
     fn save_locked(&self, expected: Option<&str>, payload: &[u8]) -> Result<String, Failure> {
-        let layout = self.layout()?;
-        let changed = ErrorCode::Conflict;
-        let legacy_revision = (layout == Layout::Legacy)
-            .then(|| filesystem::selection_fingerprint_at(self.root(), layout))
-            .transpose()?;
-        let path = self.selected(layout)?;
-        if legacy_revision
-            .as_ref()
-            .is_some_and(|revision| revision.family_digest.is_some() != path.is_some())
-        {
-            return Err(Failure::new(changed));
+        let layout = Layout::Native;
+        if self.layout()? != layout {
+            return Err(Failure::new(ErrorCode::LegacyMigrationRequired));
         }
+        let changed = ErrorCode::Conflict;
+        let path = self.selected(layout)?;
         let current = path
             .as_ref()
-            .map(|path| {
-                let family = legacy_revision
-                    .as_ref()
-                    .and_then(|revision| revision.family_digest);
-                self.read_primary(path, layout, family)
-            })
+            .map(|path| self.read_primary(path, layout, None))
             .transpose()?;
         if current.as_ref().map(|row| row.generation.as_str()) != expected {
             return Err(Failure::new(changed));
         }
-        let unchanged = current.as_ref().filter(|row| row.payload == payload);
-        if let (Layout::Native, Some(path)) = (layout, path) {
-            if let Some(row) = unchanged {
-                return Ok(row.generation.clone());
+        if let Some(path) = path {
+            if let Some(row) = current.filter(|row| row.payload == payload) {
+                return Ok(row.generation);
             }
             let (temporary, generation) =
                 native_snapshot::stage_new(path.parent().unwrap(), &self.configuration, payload)?;
@@ -413,19 +419,13 @@ impl ConfigurationStore {
         self.publish_generation(
             layout,
             payload,
-            unchanged,
+            None,
             SelectorPublication::Create,
             changed,
             |reservation| {
-                if let Some(revision) = &legacy_revision
-                    && &filesystem::selection_fingerprint_at(self.root(), layout)? != revision
-                {
-                    return Err(Failure::new(changed));
-                }
-                if current.is_none()
-                    && self
-                        .selected_excluding_reservation(layout, reservation)?
-                        .is_some()
+                if self
+                    .selected_excluding_reservation(layout, reservation)?
+                    .is_some()
                 {
                     return Err(Failure::new(changed));
                 }
@@ -576,7 +576,8 @@ impl ConfigurationStore {
     /// The expected primary generation is content-bound; preparation never grants an
     /// editing baseline, replaces a checkpoint or interprets either payload.
     pub fn prepare_backup(&self, expected_generation: &str) -> Result<BackupPreparation, Failure> {
-        let (capture, revision) = self.capture_checkpoint(expected_generation)?;
+        let (capture, revision) =
+            self.capture_checkpoint(expected_generation, CheckpointAdmission::AllowLegacy)?;
         let captured = capture?;
         let token = self.backup_token(BackupPurpose::Rotate, expected_generation, &revision);
         Ok(BackupPreparation {
@@ -590,13 +591,15 @@ impl ConfigurationStore {
     /// Refresh the checkpoint from a known primary generation. The host reviews
     /// opaque checkpoint bytes outside the storage lease. Its decision stays
     /// bound to that capture, including when a fresh file must retain the old
-    /// checkpoint. Storage damage also uses fresh reconstruction.
+    /// checkpoint. Storage damage also uses fresh reconstruction. Legacy storage
+    /// requires explicit migration or recovery before ordinary refresh.
     pub fn refresh_checkpoint<E: From<Failure>>(
         &self,
         expected_generation: &str,
         validate_existing: impl FnOnce(&Snapshot) -> Result<CheckpointAction, E>,
     ) -> Result<BackupSnapshot, E> {
-        let (capture, revision) = self.capture_checkpoint(expected_generation)?;
+        let (capture, revision) =
+            self.capture_checkpoint(expected_generation, CheckpointAdmission::NativeOnly)?;
         let action = match capture {
             Ok(captured) => match captured.snapshot {
                 Some((snapshot, _)) => validate_existing(&snapshot)?,
@@ -621,10 +624,20 @@ impl ConfigurationStore {
     fn capture_checkpoint(
         &self,
         expected_generation: &str,
+        admission: CheckpointAdmission,
     ) -> Result<(Result<CapturedBackup<Snapshot>, Failure>, BackupRevision), Failure> {
         let _lease = self.lock()?;
-        self.backup_source(expected_generation)?;
-        let revision = self.backup_revision()?;
+        let revision = match admission {
+            CheckpointAdmission::AllowLegacy => {
+                self.backup_source(expected_generation, self.layout()?)?;
+                self.backup_revision()?
+            }
+            CheckpointAdmission::NativeOnly => {
+                let revision = self.backup_revision_with_reservation(None, admission)?;
+                self.backup_source(expected_generation, revision.primary_layout)?;
+                revision
+            }
+        };
         #[cfg(test)]
         tests::phase(tests::Phase::PreparationAdmitted);
         let captured = self.capture_backup_locked(&revision, None, |generation, payload, _| {
@@ -725,7 +738,8 @@ impl ConfigurationStore {
 
     /// Rotates only the checkpoint revision returned by prepare_backup, after host
     /// validation. The token is mandatory even when no backup exists or it already
-    /// matches the primary. Reprepare and revalidate after BackupChanged.
+    /// matches the primary. Reprepare and revalidate after BackupChanged. Legacy
+    /// storage requires explicit migration or recovery before rotation.
     pub fn create_backup(
         &self,
         expected_generation: &str,
@@ -736,9 +750,10 @@ impl ConfigurationStore {
         if self.backup_token(BackupPurpose::Rotate, expected_generation, &revision) != token {
             return Err(Failure::new(ErrorCode::BackupChanged));
         }
+        CheckpointAdmission::NativeOnly.check(revision.primary_layout, revision.backup_layout)?;
         #[cfg(test)]
         tests::phase(tests::Phase::RotationAdmitted);
-        let current = self.backup_source(expected_generation)?;
+        let current = self.backup_source(expected_generation, revision.primary_layout)?;
         // The comparison and replacement path must use the same captured raw
         // revision. Re-resolving a live selector after review could
         // retain path B while an A -> B -> A selector change passes validation.
@@ -747,28 +762,23 @@ impl ConfigurationStore {
         #[cfg(test)]
         tests::phase(tests::Phase::RotationCaptured);
         let replace = match captured.snapshot {
-            Some((true, modified_at))
-                if revision.primary_layout == Layout::Native
-                    && revision.backup_layout == Layout::Native =>
-            {
+            Some((true, modified_at)) => {
                 #[cfg(test)]
                 tests::phase(tests::Phase::BeforeRotationPublication);
                 self.require_backup_revision(&revision, None)?;
                 return Ok(self.backup_snapshot(current.into_snapshot(), modified_at, &revision));
             }
-            Some(_)
-                if revision.primary_layout == Layout::Native
-                    && revision.backup_layout == Layout::Native =>
-            {
-                Some(captured.path)
-            }
-            _ => None,
+            Some(_) => Some(captured.path),
+            None => None,
         };
         self.publish_backup(current, replace.as_deref(), &revision)
     }
 
-    fn backup_source(&self, expected_generation: &str) -> Result<VerifiedSnapshot, Failure> {
-        let layout = self.layout()?;
+    fn backup_source(
+        &self,
+        expected_generation: &str,
+        layout: Layout,
+    ) -> Result<VerifiedSnapshot, Failure> {
         let source = self
             .selected(layout)?
             .ok_or_else(|| Failure::new(ErrorCode::NotInitialized))?;
@@ -785,13 +795,6 @@ impl ConfigurationStore {
         replace: Option<&Path>,
         revision: &BackupRevision,
     ) -> Result<BackupSnapshot, Failure> {
-        let migrated;
-        let revision = if revision.primary_layout == Layout::Legacy {
-            migrated = self.upgrade_before_checkpoint(&current, revision)?;
-            &migrated
-        } else {
-            revision
-        };
         let layout = Layout::Native;
         let directory = self.root().join(layout.backups());
         filesystem::directory(&directory)?;
@@ -854,7 +857,7 @@ impl ConfigurationStore {
         if migrated.backup_layout != backup_layout || migrated.backup != backup {
             return Err(Failure::new(changed));
         }
-        self.backup_source(&current.generation)?;
+        self.backup_source(&current.generation, Layout::Native)?;
         Ok(migrated)
     }
 
@@ -877,19 +880,20 @@ impl ConfigurationStore {
     }
 
     fn backup_revision(&self) -> Result<BackupRevision, Failure> {
-        self.backup_revision_with_reservation(None)
+        self.backup_revision_with_reservation(None, CheckpointAdmission::AllowLegacy)
     }
 
     fn backup_revision_with_reservation(
         &self,
         reservation: Option<&OsStr>,
+        admission: CheckpointAdmission,
     ) -> Result<BackupRevision, Failure> {
         let primary_layout = self.layout()?;
-        let backup_layout = filesystem::backup_layout(self.root(), reservation, primary_layout)?
-            .require_decoder()?;
+        let backup_layout = filesystem::backup_layout(self.root(), reservation, primary_layout)?;
+        admission.check(primary_layout, backup_layout)?;
         Ok(BackupRevision {
             primary_layout,
-            backup_layout,
+            backup_layout: backup_layout.require_decoder()?,
             primary: filesystem::selection_fingerprint_at(self.root(), primary_layout)?,
             backup: filesystem::backup_fingerprint_at(self.root(), reservation, backup_layout)?,
         })
@@ -900,7 +904,9 @@ impl ConfigurationStore {
         revision: &BackupRevision,
         reservation: Option<&OsStr>,
     ) -> Result<(), Failure> {
-        if &self.backup_revision_with_reservation(reservation)? != revision {
+        if &self.backup_revision_with_reservation(reservation, CheckpointAdmission::AllowLegacy)?
+            != revision
+        {
             return Err(Failure::new(ErrorCode::BackupChanged));
         }
         Ok(())
@@ -939,7 +945,7 @@ impl ConfigurationStore {
     /// This does not grant editing permission or replace any retained backup family.
     pub fn prepare_backup_rebuild(&self, expected_generation: &str) -> Result<String, Failure> {
         let _lease = self.lock()?;
-        self.backup_source(expected_generation)?;
+        self.backup_source(expected_generation, self.layout()?)?;
         let revision = self.backup_revision()?;
         #[cfg(test)]
         tests::phase(tests::Phase::ReconstructionAdmitted);
@@ -962,7 +968,7 @@ impl ConfigurationStore {
         }
         #[cfg(test)]
         tests::phase(tests::Phase::ReconstructionAdmitted);
-        let current = self.backup_source(expected_generation)?;
+        let current = self.backup_source(expected_generation, revision.primary_layout)?;
         self.review_backup_for_rebuild(&revision)?;
         if let filesystem::BackupSelection::DamagedMarker(digest) = &revision.backup.selection {
             let marker_name = revision.backup_layout.active_backup();
@@ -977,6 +983,11 @@ impl ConfigurationStore {
                 ErrorCode::BackupChanged,
             )?;
         }
+        let revision = if revision.primary_layout == Layout::Legacy {
+            self.upgrade_before_checkpoint(&current, &revision)?
+        } else {
+            revision
+        };
         self.publish_backup(current, None, &revision)
     }
     /// Binds host-validated caller bytes to the current raw selection, including damage.

@@ -119,9 +119,12 @@ fn legacy_read_and_rejected_save_leave_the_owner_untouched() {
     assert_eq!(
         store
             .save(original.generation.as_deref(), b"unchanged bytes")
-            .unwrap(),
-        original
+            .unwrap_err()
+            .code,
+        ErrorCode::LegacyMigrationRequired
     );
+    assert_eq!(fs::read(&marker).unwrap(), owner.as_bytes());
+    store.migrate_legacy().unwrap();
     assert_eq!(fs::read(&marker).unwrap(), store.native_owner().as_bytes());
     let reopened = ConfigurationStore::open_existing(store.configuration.clone()).unwrap();
     assert_eq!(reopened.load().unwrap(), original);
@@ -150,9 +153,7 @@ fn migration_reads_committed_wal_from_a_private_copy_and_fences_legacy_writes() 
     assert_eq!(observed.payload.as_deref(), Some(latest.as_slice()));
     assert_ne!(observed.generation, original.generation);
 
-    let migrated = store
-        .save(observed.generation.as_deref(), b"next app save")
-        .unwrap();
+    store.migrate_legacy().unwrap();
     assert_eq!(store.layout().unwrap(), Layout::Native);
     assert_eq!(fs::read(&old_selector).unwrap(), old_selection);
     assert_eq!(
@@ -160,12 +161,12 @@ fn migration_reads_committed_wal_from_a_private_copy_and_fences_legacy_writes() 
         raw_family
     );
     let reopened = ConfigurationStore::open_existing(store.configuration.clone()).unwrap();
-    assert_eq!(reopened.load().unwrap(), migrated);
+    assert_eq!(reopened.load().unwrap(), observed);
 
     // An older process whose write lease check preceded the cutover can still
     // write the obsolete SQLite path, but cannot affect native selection.
     write_legacy_row(&writer, b"old write");
-    assert_eq!(reopened.load().unwrap(), migrated);
+    assert_eq!(reopened.load().unwrap(), observed);
     fs::remove_file(store.root().join(Layout::Native.active_generation())).unwrap();
     assert_eq!(
         reopened.load().unwrap_err().code,
@@ -303,9 +304,9 @@ fn interrupted_migration_retries_from_the_authoritative_legacy_revision() {
         }));
     });
     let clear = ClearPhaseHook;
-    let interrupted = store.save(original.generation.as_deref(), b"uncommitted native record");
+    let interrupted = store.migrate_legacy();
     drop(clear);
-    assert_eq!(interrupted.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(interrupted.unwrap_err().code, ErrorCode::BackupChanged);
     assert_eq!(store.layout().unwrap(), Layout::Legacy);
     let abandoned_id = fs::read_to_string(&staged_marker).unwrap();
     let abandoned = store
@@ -317,12 +318,7 @@ fn interrupted_migration_retries_from_the_authoritative_legacy_revision() {
     let current = reopened.load().unwrap();
     assert_eq!(current.payload.as_deref(), Some(changed_bytes.as_slice()));
     assert_ne!(current.generation, original.generation);
-    assert_eq!(
-        reopened
-            .save(current.generation.as_deref(), changed_bytes)
-            .unwrap(),
-        current
-    );
+    reopened.migrate_legacy().unwrap();
     assert_eq!(reopened.layout().unwrap(), Layout::Native);
     assert_eq!(reopened.load().unwrap(), current);
     assert_eq!(fs::read(abandoned).unwrap(), abandoned_bytes);
@@ -420,6 +416,7 @@ fn reconstruction_rechecks_the_previous_checkpoint_after_staging_the_new_one() {
         let previous_layout = store.layout().unwrap();
         let marker = store.root().join(previous_layout.active_backup());
         let previous = if legacy {
+            store.migrate_legacy().unwrap();
             crate::tests::install_legacy_checkpoint(store.root(), false)
         } else {
             let preparation = store.prepare_backup(generation).unwrap();

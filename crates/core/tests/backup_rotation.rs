@@ -102,6 +102,7 @@ fn legacy_checkpoint_keeps_the_verified_row_without_copying_unused_pages() {
     let store = open(root);
     let current = store.load().unwrap();
 
+    store.migrate_legacy().unwrap();
     let saved = checkpoint(&store, current.generation.as_deref().unwrap());
     assert_eq!(saved.snapshot, current);
     assert_eq!(store.read_backup().unwrap(), saved);
@@ -284,6 +285,17 @@ fn legacy_checkpoint_invalidates_reviewed_absence_and_is_superseded_by_native_ch
         review.backup.unwrap().snapshot.payload.as_deref(),
         Some(b"new unreviewed backup".as_slice())
     );
+    assert_eq!(
+        store
+            .create_backup(generation, &review.token)
+            .unwrap_err()
+            .code,
+        ErrorCode::LegacyMigrationRequired
+    );
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    assert!(!root.join(BACKUPS).exists());
+    store.migrate_legacy().unwrap();
+    let review = store.prepare_backup(generation).unwrap();
     let native = store.create_backup(generation, &review.token).unwrap();
     assert_eq!(native.snapshot, current);
     assert_eq!(store.read_backup().unwrap(), native);

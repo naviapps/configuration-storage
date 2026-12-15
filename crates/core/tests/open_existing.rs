@@ -355,7 +355,7 @@ fn legacy_admission_defers_sqlite_reads_and_preserves_the_corrupt_original() {
     );
     assert_eq!(
         failure(store.save(None, b"default")).code,
-        ErrorCode::InvalidStoredData
+        ErrorCode::LegacyMigrationRequired
     );
     assert_eq!(fs::read(database).unwrap(), corrupt);
     assert_eq!(fs::read_to_string(selector).unwrap(), name);

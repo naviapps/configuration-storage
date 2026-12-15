@@ -55,7 +55,7 @@ pub(crate) fn install_legacy_checkpoint(root: &Path, versioned: bool) -> PathBuf
     } else {
         directory.join(filesystem::LEGACY_BACKUP_FILE)
     };
-    fs::copy(selected(root), &path).unwrap();
+    fs::copy(selected_in(root, layout), &path).unwrap();
     if versioned {
         fs::write(root.join(layout.active_backup()), id).unwrap();
     }
@@ -74,7 +74,9 @@ fn store_layout(root: &Path) -> Layout {
 }
 
 fn selected(root: &Path) -> PathBuf {
-    let layout = store_layout(root);
+    selected_in(root, store_layout(root))
+}
+fn selected_in(root: &Path, layout: Layout) -> PathBuf {
     let name = fs::read_to_string(root.join(layout.active_generation())).unwrap();
     root.join(layout.generations())
         .join(layout.snapshot_filename(&name))
@@ -1527,6 +1529,7 @@ fn valid_utf16_sqlite_envelope_can_be_read_and_updated() {
     fs::write(&path, &bytes).unwrap();
     assert_eq!(store.load().unwrap(), expected);
     assert_eq!(fs::read(&path).unwrap(), bytes);
+    store.migrate_legacy().unwrap();
     let updated = store
         .save(expected.generation.as_deref(), b"\x00\xff")
         .unwrap();
@@ -1537,7 +1540,7 @@ fn valid_utf16_sqlite_envelope_can_be_read_and_updated() {
 
 #[cfg(feature = "legacy-sqlite")]
 #[test]
-fn unexpected_sqlite_schema_cannot_acknowledge_a_write() {
+fn unexpected_sqlite_schema_cannot_be_migrated() {
     for sql in [
         "CREATE TRIGGER discard BEFORE UPDATE ON store_state BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER rewrite AFTER UPDATE ON store_state BEGIN UPDATE store_state SET generation='00000000-0000-0000-0000-000000000000'; END",
@@ -1545,7 +1548,7 @@ fn unexpected_sqlite_schema_cannot_acknowledge_a_write() {
         "CREATE INDEX extra ON store_state(owner)",
         "ALTER TABLE store_state ADD COLUMN extra TEXT",
     ] {
-        let (dir, store, saved) = setup_legacy(b"retain");
+        let (dir, store, _) = setup_legacy(b"retain");
         let path = selected(dir.path());
         rusqlite::Connection::open(&path)
             .unwrap()
@@ -1557,7 +1560,7 @@ fn unexpected_sqlite_schema_cannot_acknowledge_a_write() {
             ErrorCode::InvalidStoredData,
             "{sql}"
         );
-        let error = failure(store.save(saved.generation.as_deref(), b"must not be acknowledged"));
+        let error = failure(store.migrate_legacy());
         assert_eq!(error.code, ErrorCode::InvalidStoredData, "{sql}");
         assert!(error.recovery_directory.is_some());
         assert_eq!(fs::read(path).unwrap(), before, "{sql}");
@@ -1864,6 +1867,7 @@ fn recovery_capture_preserves_read_only_source_bytes_without_changing_its_permis
 #[test]
 fn a_live_backup_wal_is_captured_before_any_sqlite_read_or_replacement() {
     let (dir, store, saved) = setup_legacy(b"backup");
+    store.migrate_legacy().unwrap();
     let path = install_legacy_checkpoint(dir.path(), true);
     let newer = store.save(saved.generation.as_deref(), b"newer").unwrap();
     let external = rusqlite::Connection::open(&path).unwrap();
@@ -1898,7 +1902,7 @@ fn a_live_backup_wal_is_captured_before_any_sqlite_read_or_replacement() {
 #[cfg(feature = "legacy-sqlite")]
 #[test]
 fn reported_failure_keeps_the_only_pre_open_capture_of_each_selected_family() {
-    for operation in ["load", "save", "create-backup"] {
+    for operation in ["load", "migrate", "create-backup"] {
         for damage in ["unreadable", "invalid-payload-digest"] {
             let (dir, store, saved) = setup_legacy(b"original opaque bytes");
             let path = selected(dir.path());
@@ -1920,9 +1924,7 @@ fn reported_failure_keeps_the_only_pre_open_capture_of_each_selected_family() {
             fs::write(&journal, journal_bytes).unwrap();
             let result = match operation {
                 "load" => store.load().map(|_| ()),
-                "save" => store
-                    .save(saved.generation.as_deref(), b"must not be accepted")
-                    .map(|_| ()),
+                "migrate" => store.migrate_legacy(),
                 "create-backup" => {
                     checkpoint(&store, saved.generation.as_deref().unwrap()).map(|_| ())
                 }
