@@ -1,11 +1,11 @@
 use configuration_storage::{
-    Configuration, ConfigurationStore, ErrorCode, MAXIMUM_PAYLOAD_BYTES, read_recovery_copy,
-    validate_recovery_copy_configuration, write_recovery_copy,
+    Configuration, ConfigurationStore, ErrorCode, MAXIMUM_PAYLOAD_BYTES, create_recovery_copy,
+    read_recovery_copy, validate_recovery_copy_configuration, write_recovery_copy,
 };
-#[cfg(feature = "legacy-sqlite")]
-use std::io::ErrorKind;
 use std::{
+    error::Error,
     fs,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -324,6 +324,47 @@ fn independent_copy_round_trips_binary_and_empty_bytes_without_any_store() {
             0o600
         );
     }
+}
+
+#[test]
+fn new_copy_preserves_a_destination_created_before_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("copy");
+    let error = create_recovery_copy::<Box<dyn Error>>(&path, b"new copy", 100, || {
+        assert!(!path.exists());
+        fs::write(&path, b"concurrent copy")?;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"concurrent copy");
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn new_copy_discards_staging_if_the_host_check_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("copy");
+    let error = create_recovery_copy::<Box<dyn Error>>(&path, b"new copy", 100, || {
+        assert!(!path.exists());
+        let mut entries = fs::read_dir(directory.path())?;
+        let staging = entries.next().unwrap()?;
+        assert!(staging.file_type()?.is_dir());
+        assert!(entries.next().is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(staging.metadata()?.permissions().mode() & 0o077, 0);
+        }
+        assert_eq!(fs::read_dir(staging.path())?.count(), 1);
+        Err("Destination directory changed.".into())
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Destination directory changed.");
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
 #[test]

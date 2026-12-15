@@ -1,7 +1,10 @@
 //! Portable, integrity-checked copies of opaque host bytes, independent of a store root.
 use crate::{ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES, digest_hex, filesystem, record};
 use sha2::{Digest, Sha256};
-use std::{io::Read, path::Path};
+use std::{
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
 
 const MAGIC: &[u8; 8] = b"NVCSCOPY";
 const VERSION: u32 = 1;
@@ -109,52 +112,101 @@ pub fn read_recovery_copy(path: &Path, maximum: usize) -> Result<RecoveryCopy, F
     })
 }
 
-/// Atomically writes and syncs an explicitly selected regular file. Existing bytes
-/// are replaced only after the staged copy verifies. The parent must already exist;
-/// on Unix its aliases are resolved before staging without resolving the final file.
-/// The host must keep destinations outside its live managed configuration directory.
-pub fn write_recovery_copy(path: &Path, payload: &[u8], maximum: usize) -> Result<(), Failure> {
+fn recovery_copy_destination(
+    path: &Path,
+    payload: &[u8],
+    maximum: usize,
+) -> Result<(PathBuf, PathBuf), Failure> {
     validate_recovery_copy_configuration(path, maximum)?;
-    if payload.len() > maximum {
+    // Path components discard trailing separators and '/.'.
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if payload.len() > maximum
+        || bytes.ends_with(b"/")
+        || bytes.ends_with(b"/.")
+        || cfg!(windows) && (bytes.ends_with(b"\\") || bytes.ends_with(b"\\."))
+    {
         return Err(Failure::new(ErrorCode::InvalidConfiguration));
     }
     let parent = path
         .parent()
         .ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
     #[cfg(unix)]
-    let (resolved_parent, resolved_path) = {
-        // Path components discard trailing separators and '/.'. Keep such
-        // directory spellings from becoming writes to a different file path.
-        let bytes = path.as_os_str().as_encoded_bytes();
-        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
-            return Err(Failure::new(ErrorCode::InvalidConfiguration));
-        }
+    let (parent, path) = {
         let name = path
             .file_name()
             .ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
-        // Stage and replace through the same resolved parent, without
-        // following or rewriting the selected final file component.
+        // Stage and publish through the same resolved parent without
+        // following the selected final file component.
         let parent = parent.canonicalize()?;
         let path = parent.join(name);
         (parent, path)
     };
-    #[cfg(unix)]
-    let (parent, path) = (resolved_parent.as_path(), resolved_path.as_path());
-    filesystem::existing_directory(parent)?;
-    if filesystem::exists(path)? {
-        filesystem::regular(path)?;
-    }
+    #[cfg(not(unix))]
+    let (parent, path) = (parent.to_path_buf(), path.to_path_buf());
+    filesystem::existing_directory(&parent)?;
+    Ok((parent, path))
+}
+
+fn stage_recovery_copy(
+    directory: &Path,
+    payload: &[u8],
+    maximum: usize,
+) -> Result<tempfile::TempPath, Failure> {
     let header = copy_header(payload);
     let staged = filesystem::stage_parts(
-        parent,
+        directory,
         tempfile::Builder::new().prefix("configuration-recovery-"),
         &[&header, payload],
     )?;
     let mut verification = filesystem::open_regular(staged.path())?;
     verify_staged_copy(&mut verification, maximum, &header, payload)?;
     filesystem::modification_time(&verification.metadata()?)?;
-    drop(verification);
-    filesystem::atomic_replace(staged.path(), path)
+    Ok(staged.into_temp_path())
+}
+
+/// Atomically writes and syncs an explicitly selected regular file. Existing bytes
+/// are replaced only after the staged copy verifies. The parent must already exist;
+/// on Unix its aliases are resolved before staging without resolving the final file.
+/// The host must keep destinations outside its live managed configuration directory.
+pub fn write_recovery_copy(path: &Path, payload: &[u8], maximum: usize) -> Result<(), Failure> {
+    let (parent, path) = recovery_copy_destination(path, payload, maximum)?;
+    if filesystem::exists(&path)? {
+        filesystem::regular(&path)?;
+    }
+    let staged = stage_recovery_copy(&parent, payload, maximum)?;
+    filesystem::atomic_replace(&staged, &path)
+}
+
+/// Publishes and syncs a verified copy without replacing an existing entry.
+/// The host must keep destinations outside its live managed configuration directory.
+/// The parent must already exist. On Unix its aliases are resolved before staging.
+/// Runs the host check after staging and verification, immediately before publication.
+/// A check failure discards the staged copy. An existing destination is reported
+/// through `io::ErrorKind::AlreadyExists`.
+pub fn create_recovery_copy<E>(
+    path: &Path,
+    payload: &[u8],
+    maximum: usize,
+    before_publish: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E>
+where
+    E: From<Failure> + From<io::Error>,
+{
+    let (parent, path) = recovery_copy_destination(path, payload, maximum)?;
+    let mut staging = tempfile::Builder::new();
+    staging.prefix(".configuration-recovery-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staging.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let staging = staging.tempdir_in(&parent)?;
+    let staged = stage_recovery_copy(staging.path(), payload, maximum)?;
+    before_publish()?;
+    filesystem::persist_new(staged, &path)?;
+    drop(staging);
+    filesystem::sync_directory(&parent)?;
+    Ok(())
 }
 
 #[cfg(test)]

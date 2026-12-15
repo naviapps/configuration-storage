@@ -1,6 +1,6 @@
 use configuration_storage::{
     Configuration, ConfigurationStore, MAXIMUM_CANDIDATES_PER_PAGE, SnapshotCandidateSource,
-    write_recovery_copy,
+    create_recovery_copy,
 };
 use std::{
     env,
@@ -80,27 +80,19 @@ fn run(args: &[OsString], mut stdout: impl Write) -> Result<(), Box<dyn Error>> 
             }
         }
         Command::Export { id, output } => {
-            let (parent, destination) =
-                recovery_destination(output, &store.configuration().directory)?;
+            let destination = recovery_destination(output, &store.configuration().directory)?;
             let candidate = store.read_snapshot_candidate(id)?;
             let payload = candidate
                 .snapshot
                 .payload
                 .ok_or_else(|| input_error("Candidate does not contain a snapshot"))?;
-            let staging = tempfile::tempdir_in(&parent)?;
-            let staged_copy = staging.path().join("recovery-copy");
-            write_recovery_copy(&staged_copy, &payload, maximum)?;
-            tempfile::TempPath::try_from_path(staged_copy)?
-                .persist_noclobber(destination)
-                .map_err(|error| error.error)?;
-            #[cfg(unix)]
-            fs::File::open(parent)?.sync_all()?;
+            create_recovery_copy::<Box<dyn Error>>(&destination, &payload, maximum, || Ok(()))?;
         }
     }
     Ok(())
 }
 
-fn recovery_destination(output: &Path, store_root: &Path) -> io::Result<(PathBuf, PathBuf)> {
+fn recovery_destination(output: &Path, store_root: &Path) -> io::Result<PathBuf> {
     let bytes = output.as_os_str().as_encoded_bytes();
     if !output.is_absolute()
         || output.components().any(|part| part == Component::ParentDir)
@@ -124,8 +116,7 @@ fn recovery_destination(output: &Path, store_root: &Path) -> io::Result<(PathBuf
             return Err(input_error("NEW_COPY must be outside the store"));
         }
     }
-    let destination = parent.join(name);
-    Ok((parent, destination))
+    Ok(parent.join(name))
 }
 
 #[cfg(unix)]

@@ -314,6 +314,10 @@ directories when selecting the resolved destination and obtain any replacement
 confirmation.
 Set a limit between 1 byte and 64 MiB for each recovery copy operation.
 
+Use `create_recovery_copy` for a new file. It runs the host's precondition after
+verifying the staged bytes and publishes only if the destination is still absent.
+If the precondition fails, the host receives its error and the staged file is discarded.
+
 The binary copy format is `NVCSCOPY`, a little-endian UInt32 version (1), a
 little-endian UInt64 payload length, a 32-byte SHA-256 digest, then exact payload bytes.
 The digest hashes `configuration-storage-recovery-copy-v1` followed by a zero byte,

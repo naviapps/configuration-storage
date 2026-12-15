@@ -8,7 +8,8 @@ mod record;
 mod recovery;
 mod snapshot;
 pub use recovery::{
-    RecoveryCopy, read_recovery_copy, validate_recovery_copy_configuration, write_recovery_copy,
+    RecoveryCopy, create_recovery_copy, read_recovery_copy, validate_recovery_copy_configuration,
+    write_recovery_copy,
 };
 mod store;
 
