@@ -126,7 +126,7 @@ impl ConfigurationStore {
                 if !root_exists {
                     return Err(Failure::new(ErrorCode::StoreMissing));
                 }
-                let _lease = store.lock_existing()?;
+                let (_lease, _) = store.lock_existing()?;
             }
         }
         Ok(store)
@@ -199,11 +199,10 @@ impl ConfigurationStore {
         layout.require_decoder()
     }
 
-    fn lock_existing(&self) -> Result<fs::File, Failure> {
+    fn lock_existing(&self) -> Result<(fs::File, Layout), Failure> {
         self.layout()?;
         let lease = filesystem::existing_lock(self.root())?;
-        self.layout()?;
-        Ok(lease)
+        Ok((lease, self.layout()?))
     }
 
     pub fn configuration(&self) -> &Configuration {
@@ -212,7 +211,7 @@ impl ConfigurationStore {
     pub(crate) fn root(&self) -> &Path {
         &self.configuration.directory
     }
-    pub(crate) fn lock(&self) -> Result<fs::File, Failure> {
+    pub(crate) fn lock(&self) -> Result<(fs::File, Layout), Failure> {
         if matches!(self.admission, Admission::ExistingOnly) {
             return self.lock_existing();
         }
@@ -220,8 +219,7 @@ impl ConfigurationStore {
         #[cfg(test)]
         tests::phase(tests::Phase::BeforeOwnedLock);
         let lease = filesystem::lock(self.root())?;
-        self.layout()?;
-        Ok(lease)
+        Ok((lease, self.layout()?))
     }
     fn selected(&self, layout: Layout) -> Result<Option<PathBuf>, Failure> {
         self.selected_excluding_reservation(layout, None)
@@ -325,8 +323,7 @@ impl ConfigurationStore {
         .map_err(|error| self.preserve_error(error, path))
     }
     pub fn load(&self) -> Result<Snapshot, Failure> {
-        let _lease = self.lock()?;
-        let layout = self.layout()?;
+        let (_lease, layout) = self.lock()?;
         let Some(path) = self.selected(layout)? else {
             return Ok(Snapshot {
                 generation: None,
@@ -381,7 +378,7 @@ impl ConfigurationStore {
         }) {
             return Err(Failure::new(ErrorCode::InvalidConfiguration).into());
         }
-        let _lease = self.lock()?;
+        let (_lease, _) = self.lock()?;
         check()?;
         self.save_locked(expected_generation, payload)
             .map_err(E::from)
@@ -564,7 +561,7 @@ impl ConfigurationStore {
     /// raw selection. Refresh after any selection change,
     /// including damage or removal; no payload interpretation is used for that binding.
     pub fn read_backup(&self) -> Result<BackupSnapshot, Failure> {
-        let _lease = self.lock()?;
+        let (_lease, _) = self.lock()?;
         let (snapshot, modified_at, revision) = self
             .read_backup_projected(None, |generation, payload, _, _| {
                 Snapshot::initialized(generation, payload)
@@ -626,10 +623,10 @@ impl ConfigurationStore {
         expected_generation: &str,
         admission: CheckpointAdmission,
     ) -> Result<(Result<CapturedBackup<Snapshot>, Failure>, BackupRevision), Failure> {
-        let _lease = self.lock()?;
+        let (_lease, layout) = self.lock()?;
         let revision = match admission {
             CheckpointAdmission::AllowLegacy => {
-                self.backup_source(expected_generation, self.layout()?)?;
+                self.backup_source(expected_generation, layout)?;
                 self.backup_revision()?
             }
             CheckpointAdmission::NativeOnly => {
@@ -747,7 +744,7 @@ impl ConfigurationStore {
         expected_generation: &str,
         token: &str,
     ) -> Result<BackupSnapshot, Failure> {
-        let _lease = self.lock()?;
+        let (_lease, _) = self.lock()?;
         let revision = self.backup_revision()?;
         if self.backup_token(BackupPurpose::Rotate, expected_generation, &revision) != token {
             return Err(Failure::new(ErrorCode::BackupChanged));
@@ -946,8 +943,8 @@ impl ConfigurationStore {
     /// Host-selected reconstruction, bound to the exact primary and raw checkpoint.
     /// This does not grant editing permission or replace any retained backup family.
     pub fn prepare_backup_rebuild(&self, expected_generation: &str) -> Result<String, Failure> {
-        let _lease = self.lock()?;
-        self.backup_source(expected_generation, self.layout()?)?;
+        let (_lease, layout) = self.lock()?;
+        self.backup_source(expected_generation, layout)?;
         let revision = self.backup_revision()?;
         #[cfg(test)]
         tests::phase(tests::Phase::ReconstructionAdmitted);
@@ -963,7 +960,7 @@ impl ConfigurationStore {
         expected_generation: &str,
         token: &str,
     ) -> Result<BackupSnapshot, Failure> {
-        let _lease = self.lock()?;
+        let (_lease, _) = self.lock()?;
         let revision = self.backup_revision()?;
         if self.backup_token(BackupPurpose::Rebuild, expected_generation, &revision) != token {
             return Err(Failure::new(ErrorCode::BackupChanged));
@@ -996,12 +993,16 @@ impl ConfigurationStore {
     /// This does not advance an editing baseline or permit a later changed payload.
     pub fn prepare_restore(&self, payload: &[u8]) -> Result<String, Failure> {
         self.validate_payload_size(payload)?;
-        let _lease = self.lock()?;
-        self.prepare_restore_locked(payload)
+        let (_lease, layout) = self.lock()?;
+        self.prepare_restore_locked(layout, payload)
     }
 
-    pub(super) fn prepare_restore_locked(&self, payload: &[u8]) -> Result<String, Failure> {
-        let revision = filesystem::selection_fingerprint_at(self.root(), self.layout()?)?;
+    pub(super) fn prepare_restore_locked(
+        &self,
+        layout: Layout,
+        payload: &[u8],
+    ) -> Result<String, Failure> {
+        let revision = filesystem::selection_fingerprint_at(self.root(), layout)?;
         Ok(self.restore_token(payload, &revision))
     }
 
@@ -1018,8 +1019,7 @@ impl ConfigurationStore {
     /// Re-review after either caller bytes or the raw selection changes.
     pub fn restore_snapshot(&self, payload: &[u8], token: &str) -> Result<Snapshot, Failure> {
         self.validate_payload_size(payload)?;
-        let _lease = self.lock()?;
-        let layout = self.layout()?;
+        let (_lease, layout) = self.lock()?;
         let revision = filesystem::selection_fingerprint_at(self.root(), layout)?;
         if self.restore_token(payload, &revision) != token {
             return Err(Failure::new(ErrorCode::RestoreChanged));
@@ -1199,7 +1199,7 @@ impl ConfigurationStore {
     /// Restores to a new retained file only while both the validated backup and raw
     /// active selection still match the supplied token. Changes return BackupChanged.
     pub fn restore_backup(&self, validated_token: &str) -> Result<Snapshot, Failure> {
-        let _lease = self.lock()?;
+        let (_lease, _) = self.lock()?;
         let (payload, _, revision) =
             self.read_backup_projected(None, |generation, payload, revision, _| {
                 (self.backup_token(BackupPurpose::Restore, &generation, revision)

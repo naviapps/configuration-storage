@@ -114,6 +114,16 @@ impl ConfigurationStore {
         after: Option<&str>,
         source: Option<SnapshotCandidateSource>,
     ) -> Result<SnapshotCandidatePage, Failure> {
+        self.list_candidate_references(limit, after, source, true)
+    }
+
+    fn list_candidate_references(
+        &self,
+        limit: usize,
+        after: Option<&str>,
+        source: Option<SnapshotCandidateSource>,
+        include_selection: bool,
+    ) -> Result<SnapshotCandidatePage, Failure> {
         if !(1..=MAXIMUM_CANDIDATES_PER_PAGE).contains(&limit)
             || after.is_some_and(|value| {
                 parse_id(value).is_none_or(|(_, cursor_source, _)| {
@@ -123,8 +133,7 @@ impl ConfigurationStore {
         {
             return Err(Failure::new(ErrorCode::InvalidConfiguration));
         }
-        let _lease = self.lock()?;
-        let layout = self.layout()?;
+        let (_lease, layout) = self.lock()?;
         let layouts: &[Layout] = match layout {
             Layout::Legacy => &[Layout::Legacy],
             Layout::Native => &[Layout::Legacy, Layout::Native],
@@ -195,14 +204,13 @@ impl ConfigurationStore {
                 SnapshotCandidateSource::Generation => &mut generations,
                 SnapshotCandidateSource::Backup => &mut backups,
             };
-            if selection.is_none() {
+            if include_selection && selection.is_none() {
                 *selection = Some(self.candidate_selection(source, layout));
             }
             candidates.push(SnapshotCandidateReference {
                 is_selected: selection
                     .as_ref()
-                    .unwrap()
-                    .as_ref()
+                    .and_then(Option::as_ref)
                     .map(|selected| selected == &id),
                 id,
                 source,
@@ -225,12 +233,12 @@ impl ConfigurationStore {
         source: Option<SnapshotCandidateSource>,
         mut summarize: impl FnMut(&[u8]) -> Option<T>,
     ) -> Result<SnapshotSummaryPage<T>, Failure> {
-        let page = self.list_snapshot_candidates(limit, after, source)?;
+        let page = self.list_candidate_references(limit, after, source, false)?;
         let entries: Vec<_> = page
             .candidates
             .iter()
             .filter_map(|reference| {
-                let candidate = self.read_snapshot_candidate(&reference.id).ok()?;
+                let candidate = self.read_candidate(&reference.id, false).ok()?;
                 Some(SnapshotSummary {
                     id: candidate.id,
                     generation: candidate.snapshot.generation?,
@@ -249,21 +257,30 @@ impl ConfigurationStore {
     /// Verifies native snapshots directly and inspects SQLite families in a private copy.
     /// Original main/journal/WAL/SHM files are never opened by SQLite or modified.
     pub fn read_snapshot_candidate(&self, id: &str) -> Result<SnapshotCandidate, Failure> {
+        self.read_candidate(id, true)
+    }
+
+    fn read_candidate(
+        &self,
+        id: &str,
+        include_selection: bool,
+    ) -> Result<SnapshotCandidate, Failure> {
         let (file_layout, source, stem) =
             parse_id(id).ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
-        let _lease = self.lock()?;
-        let layout = self.layout()?;
+        let (_lease, layout) = self.lock()?;
         let (snapshot, modified_at) =
             self.read_candidate_locked(layout, file_layout, source, stem)?;
+        let selection = if include_selection {
+            self.candidate_selection(source, layout)
+        } else {
+            None
+        };
         Ok(SnapshotCandidate {
             id: id.to_owned(),
             source,
             snapshot,
             modified_at,
-            is_selected: self
-                .candidate_selection(source, layout)
-                .as_ref()
-                .map(|selected| selected == id),
+            is_selected: selection.map(|selected| selected == id),
         })
     }
 
@@ -280,9 +297,9 @@ impl ConfigurationStore {
     ) -> Result<PreparedSnapshotRestore, Failure> {
         let (file_layout, source, stem) =
             parse_id(id).ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
-        let _lease = self.lock()?;
+        let (_lease, layout) = self.lock()?;
         let (snapshot, modified_at) =
-            self.read_candidate_locked(self.layout()?, file_layout, source, stem)?;
+            self.read_candidate_locked(layout, file_layout, source, stem)?;
         let payload = snapshot
             .payload
             .filter(|_| {
@@ -290,7 +307,7 @@ impl ConfigurationStore {
                     && modified_at == expected_modified_at
             })
             .ok_or_else(|| Failure::new(ErrorCode::RestoreChanged))?;
-        let token = self.prepare_restore_locked(&payload)?;
+        let token = self.prepare_restore_locked(self.layout()?, &payload)?;
         Ok(PreparedSnapshotRestore { payload, token })
     }
 
