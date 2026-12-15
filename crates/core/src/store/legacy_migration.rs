@@ -87,7 +87,7 @@ impl ConfigurationStore {
                     &copied,
                     &self.configuration,
                     database::SnapshotRead::InspectionCopy,
-                    |record, _| Ok(Some(record.into_owned())),
+                    |record| Ok(Some(record.into_owned())),
                 )
             }
             BackupSelection::DamagedMarker(_) => Err(Failure::new(ErrorCode::InvalidStoredData)),

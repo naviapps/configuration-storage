@@ -685,22 +685,24 @@ impl ConfigurationStore {
                 snapshot: None,
             });
         }
+        let project = |generation: String, payload: &[u8]| {
+            let matches = current.is_some_and(|current| {
+                current.generation == generation && current.payload.as_slice() == payload
+            });
+            project(generation, payload, matches)
+        };
         let snapshot = match revision.backup_layout {
             #[cfg(feature = "legacy-sqlite")]
             Layout::Legacy => database::with_snapshot(
                 &captured,
                 &self.configuration,
-                current.map_or(SnapshotRead::VerifiedReadOnly, SnapshotRead::CheckpointOf),
-                |row, matches| Ok(project(row.generation, row.payload, matches)),
+                SnapshotRead::VerifiedReadOnly,
+                |row| Ok(project(row.generation, row.payload)),
             ),
             #[cfg(not(feature = "legacy-sqlite"))]
             Layout::Legacy => Err(Failure::new(ErrorCode::LegacyMigrationRequired)),
-            Layout::Native => native_snapshot::read(&captured, &self.configuration).map(|row| {
-                let matches = current.is_some_and(|current| {
-                    current.generation == row.generation && current.payload == row.payload
-                });
-                project(row.generation, &row.payload, matches)
-            }),
+            Layout::Native => native_snapshot::read(&captured, &self.configuration)
+                .map(|row| project(row.generation, &row.payload)),
         }
         .map_err(|error| self.preserve_error(error, &path))?;
         let modified_at = filesystem::modification_time(&fs::metadata(&path)?)?;
@@ -928,7 +930,7 @@ impl ConfigurationStore {
                 &captured,
                 &self.configuration,
                 SnapshotRead::InspectionCopy,
-                |_, _| Ok(()),
+                |_| Ok(()),
             ),
             #[cfg(not(feature = "legacy-sqlite"))]
             Layout::Legacy => Err(Failure::new(ErrorCode::LegacyMigrationRequired)),

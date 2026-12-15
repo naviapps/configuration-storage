@@ -50,11 +50,10 @@ fn open(path: &Path, write: bool) -> Result<Connection, Failure> {
     connection.busy_timeout(Duration::from_millis(100))?;
     Ok(connection)
 }
-fn read<T, V>(
+fn read<T>(
     connection: &Connection,
     configuration: &Configuration,
-    verify_payload: impl FnOnce(&[u8], &str) -> Option<V>,
-    project: impl FnOnce(VerifiedSnapshot<&[u8]>, V) -> Result<T, Failure>,
+    project: impl FnOnce(VerifiedSnapshot<&[u8]>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     if connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 1 {
         return Err(Failure::new(ErrorCode::UnsupportedFormatVersion));
@@ -106,26 +105,19 @@ fn read<T, V>(
     let ValueRef::Blob(payload) = row.get_ref(3)? else {
         return Err(Failure::new(ErrorCode::InvalidStoredData));
     };
-    let verified = verify_payload(payload, &checksum)
-        .ok_or_else(|| Failure::new(ErrorCode::InvalidStoredData))?;
-    project(
-        VerifiedSnapshot {
-            generation: editing_generation(&configuration.owner, &nonce, &checksum),
-            payload,
-            nonce,
-            checksum,
-        },
-        verified,
-    )
+    if payload_digest(payload) != checksum {
+        return Err(Failure::new(ErrorCode::InvalidStoredData));
+    }
+    project(VerifiedSnapshot {
+        generation: editing_generation(&configuration.owner, &nonce, &checksum),
+        payload,
+        nonce,
+        checksum,
+    })
 }
 
-fn verify_checksum(payload: &[u8], checksum: &str) -> bool {
-    payload_digest(payload) == checksum
-}
-
-pub(crate) enum SnapshotRead<'a> {
+pub(crate) enum SnapshotRead {
     VerifiedReadOnly,
-    CheckpointOf(&'a VerifiedSnapshot),
     /// Only for a disposable copy: opening SQLite may consume its copied sidecars.
     InspectionCopy,
 }
@@ -152,7 +144,7 @@ pub(crate) fn read_captured(
         &captured,
         configuration,
         SnapshotRead::InspectionCopy,
-        |row, _| Ok(row.into_owned()),
+        |row| Ok(row.into_owned()),
     );
     // Compare the original with the bytes actually copied, including sidecars. The
     // private SQLite recovery may already have changed the copy at this point.
@@ -164,8 +156,8 @@ pub(crate) fn read_captured(
 pub(crate) fn with_snapshot<T>(
     path: &Path,
     configuration: &Configuration,
-    mode: SnapshotRead<'_>,
-    project: impl FnOnce(VerifiedSnapshot<&[u8]>, bool) -> Result<T, Failure>,
+    mode: SnapshotRead,
+    project: impl FnOnce(VerifiedSnapshot<&[u8]>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     let mut connection = open(path, matches!(mode, SnapshotRead::InspectionCopy))?;
     let transaction = connection.transaction()?;
@@ -173,27 +165,7 @@ pub(crate) fn with_snapshot<T>(
     if status != "ok" {
         return Err(Failure::new(ErrorCode::InvalidStoredData));
     }
-    let result = read(
-        &transaction,
-        configuration,
-        |payload, checksum| {
-            // Reuse the primary's checksum and exact byte comparison together.
-            // A different row must still pass its own integrity check.
-            if let SnapshotRead::CheckpointOf(previous) = mode
-                && previous.checksum == checksum
-                && previous.payload == payload
-            {
-                return Some(true);
-            }
-            verify_checksum(payload, checksum).then_some(false)
-        },
-        |row, matched_payload| {
-            let matches_checkpoint = matched_payload
-                && matches!(mode, SnapshotRead::CheckpointOf(previous)
-                    if previous.generation == row.generation);
-            project(row, matches_checkpoint)
-        },
-    )?;
+    let result = read(&transaction, configuration, project)?;
     transaction.commit()?;
     Ok(result)
 }

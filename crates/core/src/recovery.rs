@@ -1,15 +1,13 @@
 //! Portable, integrity-checked copies of opaque host bytes, independent of a store root.
-use crate::{ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES, digest_hex, filesystem};
+use crate::{ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES, digest_hex, filesystem, record};
 use sha2::{Digest, Sha256};
-use std::{
-    io::{Read, Write},
-    path::Path,
-};
+use std::{io::Read, path::Path};
 
 const MAGIC: &[u8; 8] = b"NVCSCOPY";
 const VERSION: u32 = 1;
 const PREFIX_BYTES: usize = 20;
 const HEADER_BYTES: usize = PREFIX_BYTES + 32;
+const INVALID: ErrorCode = ErrorCode::InvalidRecoveryCopy;
 
 /// Verified bytes and file information. The digest checks integrity, not authenticity.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,7 +26,7 @@ pub fn validate_recovery_copy_configuration(path: &Path, maximum: usize) -> Resu
     Ok(())
 }
 fn invalid() -> Failure {
-    Failure::new(ErrorCode::InvalidRecoveryCopy)
+    Failure::new(INVALID)
 }
 fn digest(prefix: &[u8], payload: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -38,30 +36,12 @@ fn digest(prefix: &[u8], payload: &[u8]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn read_exact(file: &mut impl Read, bytes: &mut [u8]) -> Result<(), Failure> {
-    file.read_exact(bytes).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::UnexpectedEof {
-            invalid()
-        } else {
-            error.into()
-        }
-    })
-}
-
-fn require_eof(file: &mut impl Read) -> Result<(), Failure> {
-    match file.read_exact(&mut [0]) {
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(()) => Err(invalid()),
-    }
-}
-
 fn read_header(
     file: &mut impl Read,
     maximum: usize,
 ) -> Result<([u8; HEADER_BYTES], usize), Failure> {
     let mut header = [0; HEADER_BYTES];
-    read_exact(file, &mut header)?;
+    record::read_exact(file, &mut header, INVALID)?;
     if &header[..8] != MAGIC {
         return Err(invalid());
     }
@@ -97,16 +77,7 @@ fn verify_staged_copy(
     if header != *expected_header {
         return Err(invalid());
     }
-    // Exact comparison covers the checksum and payload without allocating or hashing a second copy.
-    let mut buffer = [0; 64 * 1024];
-    for expected in payload.chunks(buffer.len()) {
-        let bytes = &mut buffer[..expected.len()];
-        read_exact(&mut file, bytes)?;
-        if bytes != expected {
-            return Err(invalid());
-        }
-    }
-    require_eof(&mut file)
+    record::verify_parts(&mut file, &[payload], INVALID)
 }
 
 /// Reads a bounded regular file without opening, creating or changing any store.
@@ -125,7 +96,7 @@ pub fn read_recovery_copy(path: &Path, maximum: usize) -> Result<RecoveryCopy, F
     if payload.len() != length {
         return Err(invalid());
     }
-    require_eof(&mut file)?;
+    record::require_eof(&mut file, INVALID)?;
     let actual = digest(&header[..PREFIX_BYTES], &payload);
     if actual.as_slice() != &header[PREFIX_BYTES..] {
         return Err(invalid());
@@ -174,12 +145,11 @@ pub fn write_recovery_copy(path: &Path, payload: &[u8], maximum: usize) -> Resul
         filesystem::regular(path)?;
     }
     let header = copy_header(payload);
-    let mut staged = tempfile::Builder::new()
-        .prefix("configuration-recovery-")
-        .make_in(parent, filesystem::private_new_file)?;
-    staged.write_all(&header)?;
-    staged.write_all(payload)?;
-    staged.as_file().sync_all()?;
+    let staged = filesystem::stage_parts(
+        parent,
+        tempfile::Builder::new().prefix("configuration-recovery-"),
+        &[&header, payload],
+    )?;
     let mut verification = filesystem::open_regular(staged.path())?;
     verify_staged_copy(&mut verification, maximum, &header, payload)?;
     filesystem::modification_time(&verification.metadata()?)?;

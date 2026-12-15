@@ -4,6 +4,7 @@ mod candidates;
 mod database;
 mod filesystem;
 mod native_snapshot;
+mod record;
 mod recovery;
 mod snapshot;
 pub use recovery::{

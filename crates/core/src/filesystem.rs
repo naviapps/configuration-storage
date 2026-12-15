@@ -464,9 +464,19 @@ pub(crate) fn staged_file(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTe
     let parent = path
         .parent()
         .ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
+    stage_parts(parent, &tempfile::Builder::new(), &[bytes])
+}
+
+pub(crate) fn stage_parts(
+    parent: &Path,
+    builder: &tempfile::Builder<'_, '_>,
+    parts: &[&[u8]],
+) -> Result<tempfile::NamedTempFile, Failure> {
     // Replacements retain file attributes on Windows; staging must use normal files.
-    let mut file = tempfile::Builder::new().make_in(parent, private_new_file)?;
-    file.write_all(bytes)?;
+    let mut file = builder.make_in(parent, private_new_file)?;
+    for part in parts {
+        file.write_all(part)?;
+    }
     file.as_file().sync_all()?;
     Ok(file)
 }

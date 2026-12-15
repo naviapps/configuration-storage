@@ -1,16 +1,11 @@
 //! Versioned store records for native reads and staged publication.
 
 use crate::{
-    Configuration, ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES, filesystem,
+    Configuration, ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES, filesystem, record,
     snapshot::{VerifiedSnapshot, editing_generation, payload_digest},
 };
 use sha2::{Digest, Sha256};
-use std::{
-    fs::Metadata,
-    io::{self, Read, Write},
-    ops::Range,
-    path::Path,
-};
+use std::{fs::Metadata, ops::Range, path::Path};
 use tempfile::TempPath;
 use uuid::Uuid;
 
@@ -23,9 +18,10 @@ const CHECKSUM: Range<usize> = 52..116;
 const NONCE_LENGTH: usize = 116;
 const HEADER_BYTES: usize = NONCE_LENGTH + 1;
 const MAX_NONCE_BYTES: usize = 45;
+const INVALID: ErrorCode = ErrorCode::InvalidStoredData;
 
 fn invalid() -> Failure {
-    Failure::new(ErrorCode::InvalidStoredData)
+    Failure::new(INVALID)
 }
 
 fn owner_digest(owner: &str) -> [u8; 32] {
@@ -41,24 +37,6 @@ fn header_digest(header: &[u8; HEADER_BYTES], nonce: &[u8]) -> [u8; 32] {
     hash.update(header);
     hash.update(nonce);
     hash.finalize().into()
-}
-
-fn read_exact(input: &mut impl Read, bytes: &mut [u8]) -> Result<(), Failure> {
-    input.read_exact(bytes).map_err(|error| {
-        if error.kind() == io::ErrorKind::UnexpectedEof {
-            invalid()
-        } else {
-            error.into()
-        }
-    })
-}
-
-fn require_eof(input: &mut impl Read) -> Result<(), Failure> {
-    match input.read_exact(&mut [0]) {
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(()) => Err(invalid()),
-    }
 }
 
 fn payload_limit(configuration: &Configuration) -> usize {
@@ -84,22 +62,22 @@ pub(crate) fn read_with_metadata(
 ) -> Result<(VerifiedSnapshot, Metadata), Failure> {
     let mut file = filesystem::open_regular(path)?;
     let mut header = [0; HEADER_BYTES];
-    read_exact(&mut file, &mut header[..PREFIX_BYTES])?;
+    record::read_exact(&mut file, &mut header[..PREFIX_BYTES], INVALID)?;
     if &header[..MAGIC.len()] != MAGIC {
         return Err(invalid());
     }
     if u32::from_le_bytes(header[MAGIC.len()..PREFIX_BYTES].try_into().unwrap()) != VERSION {
         return Err(Failure::new(ErrorCode::UnsupportedFormatVersion));
     }
-    read_exact(&mut file, &mut header[PREFIX_BYTES..])?;
+    record::read_exact(&mut file, &mut header[PREFIX_BYTES..], INVALID)?;
 
     let length = u64::from_le_bytes(header[LENGTH].try_into().unwrap());
     let nonce_length = usize::from(header[NONCE_LENGTH]);
     let mut nonce_bytes = [0; MAX_NONCE_BYTES];
     let nonce_bytes = nonce_bytes.get_mut(..nonce_length).ok_or_else(invalid)?;
-    read_exact(&mut file, nonce_bytes)?;
+    record::read_exact(&mut file, nonce_bytes, INVALID)?;
     let mut expected_header_digest = [0; 32];
-    read_exact(&mut file, &mut expected_header_digest)?;
+    record::read_exact(&mut file, &mut expected_header_digest, INVALID)?;
     if header_digest(&header, nonce_bytes) != expected_header_digest {
         return Err(invalid());
     }
@@ -116,8 +94,8 @@ pub(crate) fn read_with_metadata(
         return Err(invalid());
     }
     let mut payload = vec![0; length as usize];
-    read_exact(&mut file, &mut payload)?;
-    require_eof(&mut file)?;
+    record::read_exact(&mut file, &mut payload, INVALID)?;
+    record::require_eof(&mut file, INVALID)?;
     let checksum = payload_digest(&payload);
     if &header[CHECKSUM] != checksum.as_bytes() {
         return Err(invalid());
@@ -189,30 +167,17 @@ fn stage(
     header[NONCE_LENGTH] = nonce.len() as u8;
     let integrity = header_digest(&header, nonce.as_bytes());
     let parts = [header.as_slice(), nonce.as_bytes(), &integrity, payload];
-    let mut staged = tempfile::Builder::new()
+    let mut builder = tempfile::Builder::new();
+    builder
         .prefix(filesystem::GENERATION_STAGE_DATABASE_PREFIX)
-        .rand_bytes(filesystem::GENERATION_STAGE_RANDOM_LENGTH)
-        .make_in(directory, filesystem::private_new_file)?;
-    for part in parts {
-        staged.write_all(part)?;
-    }
-    staged.as_file().sync_all()?;
-    verify_staged_contents(filesystem::open_regular(staged.path())?, parts)?;
+        .rand_bytes(filesystem::GENERATION_STAGE_RANDOM_LENGTH);
+    let staged = filesystem::stage_parts(directory, &builder, &parts)?;
+    record::verify_parts(
+        &mut filesystem::open_regular(staged.path())?,
+        &parts,
+        INVALID,
+    )?;
     Ok(staged.into_temp_path())
-}
-
-fn verify_staged_contents(mut input: impl Read, parts: [&[u8]; 4]) -> Result<(), Failure> {
-    let mut buffer = [0; 64 * 1024];
-    for part in parts {
-        for expected in part.chunks(buffer.len()) {
-            let actual = &mut buffer[..expected.len()];
-            read_exact(&mut input, actual)?;
-            if actual != expected {
-                return Err(invalid());
-            }
-        }
-    }
-    require_eof(&mut input)
 }
 
 #[cfg(test)]
