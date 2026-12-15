@@ -1,5 +1,5 @@
 [tooling]
-revision = "513c9c36606409f8de0c324884a3551273af4741"
+revision = "5433a7ca9d0e442f29e7be863c2064273453aae5"
 
 [checks.rust_c]
 git_url = "https://github.com/naviapps/configuration-storage.git"
