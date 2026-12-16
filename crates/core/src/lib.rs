@@ -8,8 +8,8 @@ mod record;
 mod recovery;
 mod snapshot;
 pub use recovery::{
-    RecoveryCopy, create_recovery_copy, read_recovery_copy, validate_recovery_copy_configuration,
-    write_recovery_copy,
+    RecoveryCopy, RecoveryDestination, create_recovery_copy, read_recovery_copy,
+    validate_recovery_copy_configuration, write_recovery_copy,
 };
 mod store;
 
@@ -63,6 +63,10 @@ pub enum ErrorCode {
     BackupChanged,
     IoFailure,
     InvalidRecoveryCopy,
+    /// The selected path is invalid or overlaps a protected configuration path.
+    InvalidRecoveryDestination,
+    /// A directory retained for recovery publication changed or disappeared.
+    RecoveryDestinationChanged,
     UnsupportedRecoveryVersion,
     RestoreChanged,
     SnapshotCandidateMissing,
@@ -84,7 +88,15 @@ impl Failure {
 }
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self.code)
+        match self.code {
+            ErrorCode::InvalidRecoveryDestination => {
+                f.write_str("Output must be an absolute file path outside the protected configuration directory.")
+            }
+            ErrorCode::RecoveryDestinationChanged => {
+                f.write_str("Source or output directory changed during export.")
+            }
+            code => write!(f, "{code:?}"),
+        }
     }
 }
 impl std::error::Error for Failure {}

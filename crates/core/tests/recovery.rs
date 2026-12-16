@@ -1,6 +1,7 @@
 use configuration_storage::{
-    Configuration, ConfigurationStore, ErrorCode, MAXIMUM_PAYLOAD_BYTES, create_recovery_copy,
-    read_recovery_copy, validate_recovery_copy_configuration, write_recovery_copy,
+    Configuration, ConfigurationStore, ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES,
+    RecoveryDestination, create_recovery_copy, read_recovery_copy,
+    validate_recovery_copy_configuration, write_recovery_copy,
 };
 use std::{
     error::Error,
@@ -365,6 +366,92 @@ fn new_copy_discards_staging_if_the_host_check_fails() {
     .unwrap_err();
     assert_eq!(error.to_string(), "Destination directory changed.");
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn guarded_copy_reserves_the_name_of_a_missing_protected_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("Configuration");
+    let alias = directory.path().join("CONFIGURATION");
+
+    for (path, names_alias) in [(&source, false), (&alias, true)] {
+        let Err(error) = RecoveryDestination::resolve(&source, path, names_alias) else {
+            panic!("protected destination was admitted: {}", path.display());
+        };
+        assert_eq!(error.code, ErrorCode::InvalidRecoveryDestination);
+    }
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+
+    let outside = directory.path().join("Exports");
+    fs::create_dir(&outside).unwrap();
+    RecoveryDestination::resolve(&source, &outside.join("CONFIGURATION"), true).unwrap();
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+}
+
+#[test]
+fn guarded_copy_requires_the_protected_directory_to_keep_its_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("Configuration");
+    let path = directory.path().join("copy");
+    fs::create_dir(&source).unwrap();
+    let destination = RecoveryDestination::resolve(&source, &path, false).unwrap();
+    destination.recheck().unwrap();
+
+    fs::rename(&source, directory.path().join("OriginalConfiguration")).unwrap();
+    assert_eq!(
+        destination.recheck().unwrap_err().code,
+        ErrorCode::RecoveryDestinationChanged
+    );
+    fs::create_dir(&source).unwrap();
+    assert_eq!(
+        destination.recheck().unwrap_err().code,
+        ErrorCode::RecoveryDestinationChanged
+    );
+}
+
+#[test]
+fn guarded_copy_rejects_a_destination_parent_replaced_before_publication() {
+    for replace_existing in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("Configuration");
+        let parent = directory.path().join("Exports");
+        let displaced_parent = directory.path().join("OriginalExports");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("copy");
+        if replace_existing {
+            fs::write(&path, b"original copy").unwrap();
+        }
+        let destination = RecoveryDestination::resolve(&source, &path, false).unwrap();
+
+        let replace_parent = || -> Result<(), Box<dyn Error>> {
+            fs::rename(&parent, &displaced_parent)?;
+            fs::create_dir(&parent)?;
+            if replace_existing {
+                fs::write(&path, b"copy in replacement parent")?;
+            }
+            Ok(())
+        };
+        let result = if replace_existing {
+            destination.write_copy(b"new copy", 100, replace_parent)
+        } else {
+            destination.create_copy(b"new copy", 100, replace_parent)
+        };
+
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Failure>().unwrap().code,
+            ErrorCode::RecoveryDestinationChanged
+        );
+        let displaced_copy = displaced_parent.join("copy");
+        if replace_existing {
+            assert_eq!(fs::read(&path).unwrap(), b"copy in replacement parent");
+            assert_eq!(fs::read(displaced_copy).unwrap(), b"original copy");
+        } else {
+            assert!(!path.exists());
+            assert!(!displaced_copy.exists());
+        }
+    }
 }
 
 #[test]

@@ -287,36 +287,41 @@ are finite.
 ## Portable recovery copies
 
 A recovery copy can contain an accepted in-memory edit even when its primary store
-cannot be written. Its file operations are independent of any store root and select no
-application namespace. Hosts retain their complete payload, schema and UI policy.
+cannot be written. The host supplies the selected file and any protected configuration
+path. Hosts retain their complete payload, schema and UI policy.
 
 ```rust
-use configuration_storage::{read_recovery_copy, write_recovery_copy};
+use configuration_storage::{Failure, RecoveryDestination, read_recovery_copy};
 
 let limit = 16 * 1024 * 1024;
-write_recovery_copy(selected_path, accepted_draft, limit)?;
-let copy = read_recovery_copy(selected_path, limit)?;
+let destination = RecoveryDestination::resolve(configuration_directory, selected_path, names_alias)?;
+// Obtain approval for replacement before calling write_copy.
+destination.write_copy::<Failure>(accepted_draft, limit, || Ok(()))?;
+let copy = read_recovery_copy(destination.path(), limit)?;
 // Validate copy.payload against the host schema.
 let token = store.prepare_restore(&copy.payload)?;
 // Present the explicit review. Commit only after approval.
 let restored = store.restore_snapshot(&copy.payload, &token)?;
 ```
 
-The path must be absolute and contain neither parent components nor embedded
-NUL characters. The parent
-directory must exist. Writes stage private bytes, sync and verify them, then
-atomically replace an explicitly selected regular file. On Unix, writes resolve the existing parent once
-and use that resolved pathname throughout. The final file name is unchanged;
-directory spellings ending in a slash or slash-dot are rejected. Reads and writes
-reject final symbolic links. On Unix, a named pipe substituted during opening
-cannot make the read wait for a writer. The host must protect its live managed
-directories when selecting the resolved destination and obtain any replacement
-confirmation.
-Set a limit between 1 byte and 64 MiB for each recovery copy operation.
+Paths must be absolute and contain neither parent components nor embedded NUL
+characters. The destination parent must exist. `RecoveryDestination` resolves the
+parent and keeps the final file name. It rejects the protected path and any output
+inside an existing protected directory, using directory identities on Unix and
+Windows to detect filesystem aliases. If the protected path is absent, supply the
+`names_alias` hint when the final names may refer to the same entry on the volume.
+The admission check compares both the names and the identities of their parents.
 
-Use `create_recovery_copy` for a new file. It runs the host's precondition after
-verifying the staged bytes and publishes only if the destination is still absent.
-If the precondition fails, the host receives its error and the staged file is discarded.
+Use `create_copy` when the destination must be new. `write_copy` can atomically
+replace a selected regular file. Both methods stage private bytes, sync and verify
+them, run the caller's precondition, and recheck directory identities before publishing.
+Directory spellings ending in a slash or slash-dot are rejected. Reads and writes
+reject final symbolic links. On Unix, a named pipe substituted during opening
+cannot make the read wait for a writer. Set a limit between 1 byte and 64 MiB for
+each recovery copy operation.
+
+The path-only `create_recovery_copy` and `write_recovery_copy` functions are also
+available for callers that manage destination protection themselves.
 
 The binary copy format is `NVCSCOPY`, a little-endian UInt32 version (1), a
 little-endian UInt64 payload length, a 32-byte SHA-256 digest, then exact payload bytes.

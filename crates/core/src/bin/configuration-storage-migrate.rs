@@ -1,14 +1,13 @@
 use configuration_storage::{
-    Configuration, ConfigurationStore, MAXIMUM_CANDIDATES_PER_PAGE, SnapshotCandidateSource,
-    create_recovery_copy,
+    Configuration, ConfigurationStore, MAXIMUM_CANDIDATES_PER_PAGE, RecoveryDestination,
+    SnapshotCandidateSource,
 };
 use std::{
     env,
     error::Error,
     ffi::{OsStr, OsString},
-    fs,
     io::{self, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -80,101 +79,17 @@ fn run(args: &[OsString], mut stdout: impl Write) -> Result<(), Box<dyn Error>> 
             }
         }
         Command::Export { id, output } => {
-            let destination = recovery_destination(output, &store.configuration().directory)?;
+            let destination =
+                RecoveryDestination::resolve(&store.configuration().directory, output, false)?;
             let candidate = store.read_snapshot_candidate(id)?;
             let payload = candidate
                 .snapshot
                 .payload
                 .ok_or_else(|| input_error("Candidate does not contain a snapshot"))?;
-            create_recovery_copy::<Box<dyn Error>>(&destination, &payload, maximum, || Ok(()))?;
+            destination.create_copy::<Box<dyn Error>>(&payload, maximum, || Ok(()))?;
         }
     }
     Ok(())
-}
-
-fn recovery_destination(output: &Path, store_root: &Path) -> io::Result<PathBuf> {
-    let bytes = output.as_os_str().as_encoded_bytes();
-    if !output.is_absolute()
-        || output.components().any(|part| part == Component::ParentDir)
-        || bytes.ends_with(b"/")
-        || bytes.ends_with(b"/.")
-        || cfg!(windows) && (bytes.ends_with(b"\\") || bytes.ends_with(b"\\."))
-    {
-        return Err(input_error("NEW_COPY must be an absolute file path"));
-    }
-    let name = output
-        .file_name()
-        .ok_or_else(|| input_error("NEW_COPY must name a file"))?;
-    let parent = output
-        .parent()
-        .ok_or_else(|| input_error("NEW_COPY must name a file"))?
-        .canonicalize()?;
-    let store_id = directory_identity(store_root)?;
-    // Canonical path spellings can differ for the same case-insensitive directory.
-    for ancestor in parent.ancestors() {
-        if directory_identity(ancestor)? == store_id {
-            return Err(input_error("NEW_COPY must be outside the store"));
-        }
-    }
-    Ok(parent.join(name))
-}
-
-#[cfg(unix)]
-fn directory_identity(path: &Path) -> io::Result<(u64, u128)> {
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_dir() {
-        return Err(input_error("Expected a directory"));
-    }
-    Ok((metadata.dev(), metadata.ino().into()))
-}
-
-#[cfg(windows)]
-fn directory_identity(path: &Path) -> io::Result<(u64, u128)> {
-    use std::{
-        mem::{MaybeUninit, size_of},
-        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo,
-        GetFileInformationByHandleEx,
-    };
-
-    let file = fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    if !file.metadata()?.is_dir() {
-        return Err(input_error("Expected a directory"));
-    }
-    let mut info = MaybeUninit::<FILE_ID_INFO>::uninit();
-    // The handle is live and the buffer matches the selected information class.
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            info.as_mut_ptr().cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // The successful call initialized the buffer.
-    let info = unsafe { info.assume_init() };
-    Ok((
-        info.VolumeSerialNumber,
-        u128::from_ne_bytes(info.FileId.Identifier),
-    ))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn directory_identity(_: &Path) -> io::Result<(u64, u128)> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Checking directory identity is unsupported on this platform",
-    ))
 }
 
 fn main() -> ExitCode {
@@ -191,7 +106,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use configuration_storage::read_recovery_copy;
+    use configuration_storage::{ErrorCode, read_recovery_copy};
+    use std::fs;
 
     #[test]
     fn export_keeps_original_payload_and_refuses_to_replace_any_destination() {
@@ -246,8 +162,10 @@ mod tests {
         fs::create_dir_all(store.join("BackupsV2")).unwrap();
         let rejected = |path: &Path| {
             assert_eq!(
-                recovery_destination(path, &store).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput,
+                RecoveryDestination::resolve(&store, path, false)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidRecoveryDestination,
             );
         };
         rejected(&store.join("BackupsV2/new.recovery"));
@@ -262,6 +180,9 @@ mod tests {
             std::os::unix::fs::symlink(&store, &alias).unwrap();
             rejected(&alias.join("new.recovery"));
         }
-        assert!(recovery_destination(&workspace.path().join("copy.recovery"), &store).is_ok());
+        assert!(
+            RecoveryDestination::resolve(&store, &workspace.path().join("copy.recovery"), false)
+                .is_ok()
+        );
     }
 }
