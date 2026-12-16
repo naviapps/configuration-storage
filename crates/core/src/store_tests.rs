@@ -1182,6 +1182,85 @@ fn backup_rotation_rejects_staged_destination_aba_without_overwriting_unreviewed
 }
 
 #[test]
+fn checkpoint_refresh_reuses_the_capture_and_reads_current_noop_metadata() {
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = open_store(directory.path(), "refresh.capture.tests");
+    let original = store.save(None, b"current checkpoint").unwrap();
+    let generation = original.generation.as_deref().unwrap();
+    let preparation = store.prepare_backup(generation).unwrap();
+    let initial = store.create_backup(generation, &preparation.token).unwrap();
+    let path = backup_path(&store).unwrap();
+    let raw = fs::read(&path).unwrap();
+    let captures = Rc::new(Cell::new(0));
+    let count = Rc::clone(&captures);
+    PHASE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |phase| {
+            if phase == Phase::CapturePathResolved {
+                count.set(count.get() + 1);
+            }
+        }));
+    });
+    let clear = ClearPhaseHook;
+    let refreshed = store
+        .refresh_checkpoint::<Failure>(generation, |snapshot| {
+            assert_eq!(snapshot, &original);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(100))
+                .unwrap();
+            Ok(CheckpointAction::Rotate)
+        })
+        .unwrap();
+    drop(clear);
+
+    assert_eq!(captures.get(), 1);
+    assert_eq!(refreshed.snapshot, original);
+    assert_eq!(refreshed.token, initial.token);
+    assert_eq!(refreshed.modified_at, 100.0);
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    assert_eq!(backup_path(&store).unwrap(), path);
+}
+
+#[test]
+fn checkpoint_refresh_rechecks_absence_through_private_capture() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = open_store(directory.path(), "refresh.selection.tests");
+    let original = store.save(None, b"current primary").unwrap();
+    let generation = original.generation.as_deref().unwrap();
+    let fallback = backup_path(&store).unwrap();
+    let entry = fallback.clone();
+    let mut rotation_admitted = false;
+    PHASE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |phase| {
+            if phase == Phase::RotationAdmitted {
+                rotation_admitted = true;
+            } else if rotation_admitted && phase == Phase::CapturePathResolved {
+                fs::create_dir_all(entry.parent().unwrap()).unwrap();
+                fs::write(&entry, b"unreviewed backup").unwrap();
+            }
+        }));
+    });
+    let clear = ClearPhaseHook;
+    let result = store.refresh_checkpoint::<Failure>(generation, |_| {
+        panic!("No selected checkpoint needs validation")
+    });
+    drop(clear);
+
+    assert_eq!(result.unwrap_err().code, ErrorCode::InvalidStoredData);
+    assert_eq!(fs::read(&fallback).unwrap(), b"unreviewed backup");
+    assert!(!store.root().join(Layout::Native.active_backup()).exists());
+    assert_eq!(store.load().unwrap(), original);
+}
+
+#[test]
 fn backup_preparation_rejects_staged_aba_between_revision_and_capture() {
     let directory = tempfile::tempdir().unwrap();
     let store = open_store(directory.path(), "staged.rotation.tests");

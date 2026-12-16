@@ -597,24 +597,30 @@ impl ConfigurationStore {
     ) -> Result<BackupSnapshot, E> {
         let (capture, revision) =
             self.capture_checkpoint(expected_generation, CheckpointAdmission::NativeOnly)?;
-        let action = match capture {
-            Ok(captured) => match captured.snapshot {
-                Some((snapshot, _)) => validate_existing(&snapshot)?,
-                None => CheckpointAction::Rotate,
-            },
-            Err(error) if error.code == ErrorCode::InvalidStoredData => CheckpointAction::Rebuild,
+        match capture {
+            Ok(CapturedBackup { path, snapshot }) => {
+                let (reviewed, action) = match snapshot {
+                    Some((snapshot, _)) => {
+                        let action = validate_existing(&snapshot)?;
+                        (Some((path, snapshot)), action)
+                    }
+                    None => (None, CheckpointAction::Rotate),
+                };
+                if matches!(action, CheckpointAction::Rotate) {
+                    let (_lease, _) = self.lock()?;
+                    self.require_backup_revision(&revision, None)?;
+                    return self
+                        .rotate_checkpoint(expected_generation, &revision, reviewed)
+                        .map_err(E::from);
+                }
+            }
+            Err(error) if error.code == ErrorCode::InvalidStoredData => {}
             Err(error) => return Err(error.into()),
-        };
-        match action {
-            CheckpointAction::Rotate => self.create_backup(
-                expected_generation,
-                &self.backup_token(BackupPurpose::Rotate, expected_generation, &revision),
-            ),
-            CheckpointAction::Rebuild => self.rebuild_backup(
-                expected_generation,
-                &self.backup_token(BackupPurpose::Rebuild, expected_generation, &revision),
-            ),
         }
+        self.rebuild_backup(
+            expected_generation,
+            &self.backup_token(BackupPurpose::Rebuild, expected_generation, &revision),
+        )
         .map_err(E::from)
     }
 
@@ -749,28 +755,54 @@ impl ConfigurationStore {
         if self.backup_token(BackupPurpose::Rotate, expected_generation, &revision) != token {
             return Err(Failure::new(ErrorCode::BackupChanged));
         }
+        self.rotate_checkpoint(expected_generation, &revision, None)
+    }
+
+    fn rotate_checkpoint(
+        &self,
+        expected_generation: &str,
+        revision: &BackupRevision,
+        reviewed: Option<(PathBuf, Snapshot)>,
+    ) -> Result<BackupSnapshot, Failure> {
         CheckpointAdmission::NativeOnly.check(revision.primary_layout, revision.backup_layout)?;
         #[cfg(test)]
         tests::phase(tests::Phase::RotationAdmitted);
         let current = self.backup_source(expected_generation, revision.primary_layout)?;
-        // The comparison and replacement path must use the same captured raw
-        // revision. Re-resolving a live selector after review could
-        // retain path B while an A -> B -> A selector change passes validation.
-        let captured =
-            self.capture_backup_locked(&revision, Some(&current), |_, _, matches| matches)?;
+        // Keep the comparison and replacement target bound to the same private capture.
+        let captured = match reviewed {
+            Some((path, snapshot)) => {
+                // Live selection can reject entries outside the raw fingerprint.
+                let selected = self.backup_path_at(self.root(), revision.backup_layout)?;
+                self.require_clean_backup_path(&selected)?;
+                if selected != path {
+                    return Err(Failure::new(ErrorCode::BackupChanged));
+                }
+                // A file with identical bytes may now have a different modification time.
+                let metadata = filesystem::open_regular(&path)?.metadata()?;
+                let matches = snapshot.generation.as_deref() == Some(current.generation.as_str())
+                    && snapshot.payload.as_deref() == Some(current.payload.as_slice());
+                CapturedBackup {
+                    path,
+                    snapshot: Some((matches, filesystem::modification_time(&metadata)?)),
+                }
+            }
+            None => {
+                self.capture_backup_locked(revision, Some(&current), |_, _, matches| matches)?
+            }
+        };
         #[cfg(test)]
         tests::phase(tests::Phase::RotationCaptured);
         let replace = match captured.snapshot {
             Some((true, modified_at)) => {
                 #[cfg(test)]
                 tests::phase(tests::Phase::BeforeRotationPublication);
-                self.require_backup_revision(&revision, None)?;
-                return Ok(self.backup_snapshot(current.into_snapshot(), modified_at, &revision));
+                self.require_backup_revision(revision, None)?;
+                return Ok(self.backup_snapshot(current.into_snapshot(), modified_at, revision));
             }
             Some(_) => Some(captured.path),
             None => None,
         };
-        self.publish_backup(current, replace.as_deref(), &revision)
+        self.publish_backup(current, replace.as_deref(), revision)
     }
 
     fn backup_source(

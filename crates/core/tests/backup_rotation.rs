@@ -253,6 +253,27 @@ fn checkpoint_refresh_preserves_rejected_bytes_and_binds_reconstruction_to_revie
     assert_eq!(store.load().unwrap(), current);
 }
 
+#[test]
+fn checkpoint_refresh_rejects_rotation_when_the_callback_changes_the_backup() {
+    let fixture = tempfile::tempdir().unwrap();
+    let store = open(fixture.path());
+    let original = store.save(None, b"old checkpoint").unwrap();
+    let generation = original.generation.as_deref().unwrap();
+    checkpoint(&store, generation);
+    let current = store.save(Some(generation), b"current primary").unwrap();
+    let generation = current.generation.as_deref().unwrap();
+
+    let result = store.refresh_checkpoint::<Failure>(generation, |snapshot| {
+        assert_eq!(snapshot, &original);
+        assert_eq!(checkpoint(&store, generation).snapshot, current);
+        Ok(CheckpointAction::Rotate)
+    });
+
+    assert_eq!(result.unwrap_err().code, ErrorCode::BackupChanged);
+    assert_eq!(store.read_backup().unwrap().snapshot, current);
+    assert_eq!(store.load().unwrap(), current);
+}
+
 #[cfg(feature = "legacy-sqlite")]
 #[test]
 fn legacy_checkpoint_invalidates_reviewed_absence_and_is_superseded_by_native_checkpoint() {
