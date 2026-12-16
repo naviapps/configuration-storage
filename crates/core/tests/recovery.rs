@@ -642,7 +642,10 @@ fn changed_payload_leaves_selection_untouched_and_the_reviewed_bytes_restorable(
     changed[0] ^= 1;
 
     assert_eq!(
-        writer.restore_snapshot(&changed, &token).unwrap_err().code,
+        writer
+            .restore_snapshot_generation(&changed, &token)
+            .unwrap_err()
+            .code,
         ErrorCode::RestoreChanged
     );
     assert_eq!(fs::read(&selector).unwrap(), selection);
@@ -650,9 +653,12 @@ fn changed_payload_leaves_selection_untouched_and_the_reviewed_bytes_restorable(
     assert_eq!(fs::read_dir(root.join("GenerationsV2")).unwrap().count(), 1);
     assert_eq!(writer.load().unwrap(), initial);
 
-    let restored = writer.restore_snapshot(&approved, &token).unwrap();
+    let generation = writer
+        .restore_snapshot_generation(&approved, &token)
+        .unwrap();
+    let restored = writer.load().unwrap();
     assert_eq!(restored.payload, Some(approved));
-    assert!(restored.generation.is_some());
+    assert_eq!(restored.generation, Some(generation));
     assert_ne!(restored.generation, initial.generation);
     assert_eq!(fs::read(&primary).unwrap(), before);
 }

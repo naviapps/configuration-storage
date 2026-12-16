@@ -1051,6 +1051,17 @@ impl ConfigurationStore {
     /// Restores exactly the reviewed bytes into a fresh generation while retaining originals.
     /// Re-review after either caller bytes or the raw selection changes.
     pub fn restore_snapshot(&self, payload: &[u8], token: &str) -> Result<Snapshot, Failure> {
+        let generation = self.restore_snapshot_generation(payload, token)?;
+        Ok(Snapshot::initialized(generation, payload))
+    }
+
+    /// Restores the reviewed bytes into a fresh generation and returns its ID.
+    /// Re-review after either caller bytes or the raw selection changes.
+    pub fn restore_snapshot_generation(
+        &self,
+        payload: &[u8],
+        token: &str,
+    ) -> Result<String, Failure> {
         self.validate_payload_size(payload)?;
         let (_lease, layout) = self.lock()?;
         let revision = filesystem::selection_fingerprint_at(self.root(), layout)?;
@@ -1063,14 +1074,13 @@ impl ConfigurationStore {
             }
             Ok(())
         };
-        let generation = self.restore_payload_locked(
+        self.restore_payload_locked(
             layout,
             payload,
             revision.selector_digest,
             ErrorCode::RestoreChanged,
             validate,
-        )?;
-        Ok(Snapshot::initialized(generation, payload))
+        )
     }
     fn restore_payload_locked(
         &self,
