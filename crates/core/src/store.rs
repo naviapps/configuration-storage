@@ -9,6 +9,7 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     ffi::OsStr,
     fs,
     io::Write,
@@ -497,7 +498,7 @@ impl ConfigurationStore {
     fn read_backup_projected<T>(
         &self,
         current: Option<&VerifiedSnapshot>,
-        project: impl FnOnce(String, &[u8], &BackupRevision, bool) -> T,
+        project: impl FnOnce(String, Cow<'_, [u8]>, &BackupRevision, bool) -> T,
     ) -> Result<(T, f64, BackupRevision), Failure> {
         let revision = self.backup_revision()?;
         let path = self.backup_path_at(self.root(), revision.backup_layout)?;
@@ -564,7 +565,7 @@ impl ConfigurationStore {
         let (_lease, _) = self.lock()?;
         let (snapshot, modified_at, revision) = self
             .read_backup_projected(None, |generation, payload, _, _| {
-                Snapshot::initialized(generation, payload)
+                Snapshot::initialized(generation, payload.into_owned())
             })?;
         Ok(self.backup_snapshot(snapshot, modified_at, &revision))
     }
@@ -644,7 +645,7 @@ impl ConfigurationStore {
         #[cfg(test)]
         tests::phase(tests::Phase::PreparationAdmitted);
         let captured = self.capture_backup_locked(&revision, None, |generation, payload, _| {
-            Snapshot::initialized(generation, payload)
+            Snapshot::initialized(generation, payload.into_owned())
         });
         if captured.is_ok() {
             self.require_backup_revision(&revision, None)?;
@@ -656,7 +657,7 @@ impl ConfigurationStore {
         &self,
         revision: &BackupRevision,
         current: Option<&VerifiedSnapshot>,
-        project: impl FnOnce(String, &[u8], bool) -> T,
+        project: impl FnOnce(String, Cow<'_, [u8]>, bool) -> T,
     ) -> Result<CapturedBackup<T>, Failure> {
         let path = self.backup_path_at(self.root(), revision.backup_layout)?;
         self.require_clean_backup_path(&path)?;
@@ -670,7 +671,7 @@ impl ConfigurationStore {
         path: &Path,
         revision: &BackupRevision,
         current: Option<&VerifiedSnapshot>,
-        project: impl FnOnce(String, &[u8], bool) -> T,
+        project: impl FnOnce(String, Cow<'_, [u8]>, bool) -> T,
     ) -> Result<CapturedBackup<T>, Failure> {
         let workspace = self.stage_backup_for_review(path, revision)?;
         // A matching raw digest can describe an invalid selector or ignore an
@@ -688,9 +689,9 @@ impl ConfigurationStore {
                 snapshot: None,
             });
         }
-        let project = |generation: String, payload: &[u8]| {
+        let project = |generation: String, payload: Cow<'_, [u8]>| {
             let matches = current.is_some_and(|current| {
-                current.generation == generation && current.payload.as_slice() == payload
+                current.generation == generation && current.payload.as_slice() == payload.as_ref()
             });
             project(generation, payload, matches)
         };
@@ -700,12 +701,12 @@ impl ConfigurationStore {
                 &captured,
                 &self.configuration,
                 SnapshotRead::VerifiedReadOnly,
-                |row| Ok(project(row.generation, row.payload)),
+                |row| Ok(project(row.generation, Cow::Borrowed(row.payload))),
             ),
             #[cfg(not(feature = "legacy-sqlite"))]
             Layout::Legacy => Err(Failure::new(ErrorCode::LegacyMigrationRequired)),
             Layout::Native => native_snapshot::read(&captured, &self.configuration)
-                .map(|row| project(row.generation, &row.payload)),
+                .map(|row| project(row.generation, Cow::Owned(row.payload))),
         }
         .map_err(|error| self.preserve_error(error, &path))?;
         let modified_at = filesystem::modification_time(&fs::metadata(&path)?)?;
@@ -1236,7 +1237,7 @@ impl ConfigurationStore {
             self.read_backup_projected(None, |generation, payload, revision, _| {
                 (self.backup_token(BackupPurpose::Restore, &generation, revision)
                     == validated_token)
-                    .then(|| payload.to_vec())
+                    .then(|| payload.into_owned())
             })?;
         let payload = payload.ok_or_else(|| Failure::new(ErrorCode::BackupChanged))?;
         let generation = self.restore_payload_locked(
