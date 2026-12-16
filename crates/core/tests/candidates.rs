@@ -219,6 +219,7 @@ fn summary_pages_advance_past_unreadable_and_rejected_candidates() {
 
     let last = writer
         .summarize_snapshot_candidates(1, first.next_cursor.as_deref(), Some(Generation), |bytes| {
+            assert_eq!(writer.load().unwrap(), saved);
             Some(bytes.len())
         })
         .unwrap();

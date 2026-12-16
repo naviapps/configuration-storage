@@ -1,10 +1,11 @@
 //! Explicit bounded inspection of managed snapshot files; never chooses a recovery policy.
 use crate::{
     ConfigurationStore, ErrorCode, Failure, MAXIMUM_CANDIDATES_PER_PAGE, PreparedSnapshotRestore,
-    Snapshot, SnapshotCandidate, SnapshotCandidatePage, SnapshotCandidateReference,
-    SnapshotCandidateSource, SnapshotSummary, SnapshotSummaryPage,
+    SnapshotCandidate, SnapshotCandidatePage, SnapshotCandidateReference, SnapshotCandidateSource,
+    SnapshotSummary, SnapshotSummaryPage,
     filesystem::{self, LEGACY_BACKUP_FILE, LEGACY_BACKUP_STEM, Layout},
     native_snapshot,
+    snapshot::VerifiedSnapshot,
 };
 use std::{collections::BTreeMap, fs};
 const BACKUP_PREFIX: &str = "backup:";
@@ -234,21 +235,27 @@ impl ConfigurationStore {
         mut summarize: impl FnMut(&[u8]) -> Option<T>,
     ) -> Result<SnapshotSummaryPage<T>, Failure> {
         let page = self.list_candidate_references(limit, after, source, false)?;
+        let candidate_count = page.candidates.len();
         let entries: Vec<_> = page
             .candidates
-            .iter()
-            .filter_map(|reference| {
-                let candidate = self.read_candidate(&reference.id, false).ok()?;
+            .into_iter()
+            .filter_map(|candidate| {
+                let (file_layout, source, stem) = parse_id(&candidate.id)?;
+                let (snapshot, modified_at) = {
+                    let (_lease, layout) = self.lock().ok()?;
+                    self.read_candidate_locked(layout, file_layout, source, stem)
+                        .ok()?
+                };
                 Some(SnapshotSummary {
                     id: candidate.id,
-                    generation: candidate.snapshot.generation?,
-                    modified_at: candidate.modified_at,
-                    summary: summarize(candidate.snapshot.payload.as_deref()?)?,
+                    generation: snapshot.generation,
+                    modified_at,
+                    summary: summarize(&snapshot.payload)?,
                 })
             })
             .collect();
         Ok(SnapshotSummaryPage {
-            skipped: entries.len() != page.candidates.len(),
+            skipped: entries.len() != candidate_count,
             entries,
             next_cursor: page.next_cursor,
         })
@@ -257,36 +264,25 @@ impl ConfigurationStore {
     /// Verifies native snapshots directly and inspects SQLite families in a private copy.
     /// Original main/journal/WAL/SHM files are never opened by SQLite or modified.
     pub fn read_snapshot_candidate(&self, id: &str) -> Result<SnapshotCandidate, Failure> {
-        self.read_candidate(id, true)
-    }
-
-    fn read_candidate(
-        &self,
-        id: &str,
-        include_selection: bool,
-    ) -> Result<SnapshotCandidate, Failure> {
         let (file_layout, source, stem) =
             parse_id(id).ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
         let (_lease, layout) = self.lock()?;
         let (snapshot, modified_at) =
             self.read_candidate_locked(layout, file_layout, source, stem)?;
-        let selection = if include_selection {
-            self.candidate_selection(source, layout)
-        } else {
-            None
-        };
         Ok(SnapshotCandidate {
             id: id.to_owned(),
             source,
-            snapshot,
+            snapshot: snapshot.into_snapshot(),
             modified_at,
-            is_selected: selection.map(|selected| selected == id),
+            is_selected: self
+                .candidate_selection(source, layout)
+                .map(|selected| selected == id),
         })
     }
 
     /// Rechecks a listed candidate and binds its original bytes to the current raw
-    /// selection under one store lease. A mismatched generation or timestamp and
-    /// an uninitialized candidate return `RestoreChanged`.
+    /// selection under one store lease. A mismatched generation or timestamp
+    /// returns `RestoreChanged`.
     /// Validate the returned payload and obtain explicit approval before calling
     /// `restore_snapshot` with those bytes and token.
     pub fn prepare_snapshot_candidate_restore(
@@ -300,13 +296,10 @@ impl ConfigurationStore {
         let (_lease, layout) = self.lock()?;
         let (snapshot, modified_at) =
             self.read_candidate_locked(layout, file_layout, source, stem)?;
-        let payload = snapshot
-            .payload
-            .filter(|_| {
-                snapshot.generation.as_deref() == Some(expected_generation)
-                    && modified_at == expected_modified_at
-            })
-            .ok_or_else(|| Failure::new(ErrorCode::RestoreChanged))?;
+        if snapshot.generation != expected_generation || modified_at != expected_modified_at {
+            return Err(Failure::new(ErrorCode::RestoreChanged));
+        }
+        let payload = snapshot.payload;
         let token = self.prepare_restore_locked(self.layout()?, &payload)?;
         Ok(PreparedSnapshotRestore { payload, token })
     }
@@ -317,7 +310,7 @@ impl ConfigurationStore {
         layout: Layout,
         source: SnapshotCandidateSource,
         stem: &str,
-    ) -> Result<(Snapshot, f64), Failure> {
+    ) -> Result<(VerifiedSnapshot, f64), Failure> {
         if store_layout == Layout::Legacy && layout == Layout::Native {
             return Err(Failure::new(ErrorCode::SnapshotCandidateMissing));
         }
@@ -341,10 +334,7 @@ impl ConfigurationStore {
                 Layout::Legacy => return Err(Failure::new(ErrorCode::LegacyMigrationRequired)),
                 Layout::Native => native_snapshot::read_with_metadata(&path, &self.configuration)?,
             };
-            Ok((
-                snapshot.into_snapshot(),
-                filesystem::modification_time(&metadata)?,
-            ))
+            Ok((snapshot, filesystem::modification_time(&metadata)?))
         })();
         result.map_err(|error: Failure| {
             if matches!(
