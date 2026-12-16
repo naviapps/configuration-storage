@@ -481,9 +481,8 @@ pub(crate) fn stage_parts(
     Ok(file)
 }
 pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    staged_file(path, bytes)?
-        .persist_noclobber(path)
-        .map_err(|error| error.error)?;
+    let staged = staged_file(path, bytes)?.into_temp_path();
+    persist_new(staged, path)?;
     sync_directory(
         path.parent()
             .ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?,
@@ -500,7 +499,11 @@ pub(crate) fn persist_new(source: tempfile::TempPath, destination: &Path) -> std
     }
     #[cfg(windows)]
     {
-        move_file(&source, destination, false)
+        let mut source = source;
+        move_file(&source, destination, false)?;
+        // After the move the old name can be reused by another writer.
+        source.disable_cleanup(true);
+        Ok(())
     }
 }
 pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<(), Failure> {
