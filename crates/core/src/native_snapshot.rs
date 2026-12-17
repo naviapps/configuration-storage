@@ -116,6 +116,7 @@ pub(crate) fn stage_new(
     directory: &Path,
     configuration: &Configuration,
     payload: &[u8],
+    digest: Option<&mut Sha256>,
 ) -> Result<(TempPath, String), Failure> {
     if payload.len() > payload_limit(configuration) {
         return Err(Failure::new(ErrorCode::InvalidConfiguration));
@@ -123,7 +124,7 @@ pub(crate) fn stage_new(
     let nonce = Uuid::new_v4().to_string();
     let checksum = payload_digest(payload);
     let generation = editing_generation(&configuration.owner, &nonce, &checksum);
-    let temporary = stage(directory, configuration, &nonce, &checksum, payload)?;
+    let temporary = stage(directory, configuration, &nonce, &checksum, payload, digest)?;
     Ok((temporary, generation))
 }
 
@@ -132,6 +133,7 @@ pub(crate) fn stage_checkpoint(
     directory: &Path,
     configuration: &Configuration,
     source: &VerifiedSnapshot,
+    digest: Option<&mut Sha256>,
 ) -> Result<TempPath, Failure> {
     if source.payload.len() > payload_limit(configuration)
         || !valid_nonce(&source.nonce)
@@ -147,6 +149,7 @@ pub(crate) fn stage_checkpoint(
         &source.nonce,
         &source.checksum,
         &source.payload,
+        digest,
     )
 }
 
@@ -156,6 +159,7 @@ fn stage(
     nonce: &str,
     checksum: &str,
     payload: &[u8],
+    digest: Option<&mut Sha256>,
 ) -> Result<TempPath, Failure> {
     filesystem::existing_directory(directory)?;
     let mut header = [0; HEADER_BYTES];
@@ -176,6 +180,7 @@ fn stage(
         &mut filesystem::open_regular(staged.path())?,
         &parts,
         INVALID,
+        digest,
     )?;
     Ok(staged.into_temp_path())
 }
@@ -204,7 +209,13 @@ mod tests {
         let mut binary = vec![0xff; 64 * 1024 + 1];
         binary[3] = 0;
         for payload in [&[][..], &binary] {
-            let (path, generation) = stage_new(directory.path(), &configuration, payload).unwrap();
+            let mut digest = Sha256::new();
+            let (path, generation) =
+                stage_new(directory.path(), &configuration, payload, Some(&mut digest)).unwrap();
+            assert_eq!(
+                filesystem::file_digest(&path).unwrap(),
+                Some(digest.finalize().into())
+            );
             let (record, metadata) = read_with_metadata(&path, &configuration).unwrap();
             assert_eq!(record.generation, generation);
             assert_eq!(record.payload, payload);
@@ -233,7 +244,13 @@ mod tests {
             nonce,
             checksum,
         };
-        let path = stage_checkpoint(directory.path(), &configuration, &source).unwrap();
+        let mut digest = Sha256::new();
+        let path =
+            stage_checkpoint(directory.path(), &configuration, &source, Some(&mut digest)).unwrap();
+        assert_eq!(
+            filesystem::file_digest(&path).unwrap(),
+            Some(digest.finalize().into())
+        );
         let checkpoint = read(&path, &configuration).unwrap();
         assert_eq!(checkpoint.generation, source.generation);
         assert_eq!(checkpoint.payload, source.payload);
@@ -245,7 +262,7 @@ mod tests {
     fn rejects_truncated_appended_and_corrupted_records() {
         let directory = tempfile::tempdir().unwrap();
         let configuration = configuration(directory.path());
-        let (path, _) = stage_new(directory.path(), &configuration, b"payload").unwrap();
+        let (path, _) = stage_new(directory.path(), &configuration, b"payload", None).unwrap();
         let valid = fs::read(&path).unwrap();
         for mutation in [
             0,
@@ -273,7 +290,7 @@ mod tests {
     fn distinguishes_future_version_foreign_owner_and_excess_payload() {
         let directory = tempfile::tempdir().unwrap();
         let configuration = configuration(directory.path());
-        let (path, _) = stage_new(directory.path(), &configuration, b"payload").unwrap();
+        let (path, _) = stage_new(directory.path(), &configuration, b"payload", None).unwrap();
         let foreign = Configuration {
             owner: "example.foreign".into(),
             ..configuration.clone()
@@ -285,7 +302,7 @@ mod tests {
         };
         assert_eq!(error(&path, &limited), ErrorCode::InvalidStoredData);
         assert_eq!(
-            stage_new(directory.path(), &limited, b"payload")
+            stage_new(directory.path(), &limited, b"payload", None)
                 .err()
                 .unwrap()
                 .code,
@@ -306,7 +323,7 @@ mod tests {
     fn refuses_a_final_record_symlink() {
         let directory = tempfile::tempdir().unwrap();
         let configuration = configuration(directory.path());
-        let (path, _) = stage_new(directory.path(), &configuration, b"payload").unwrap();
+        let (path, _) = stage_new(directory.path(), &configuration, b"payload", None).unwrap();
         let link = directory.path().join("link");
         std::os::unix::fs::symlink(&*path, &link).unwrap();
         assert_eq!(error(&link, &configuration), ErrorCode::InvalidStoredData);
@@ -314,7 +331,7 @@ mod tests {
         let linked_directory = directory.path().join("linked-directory");
         std::os::unix::fs::symlink(directory.path(), &linked_directory).unwrap();
         assert_eq!(
-            stage_new(&linked_directory, &configuration, b"payload")
+            stage_new(&linked_directory, &configuration, b"payload", None)
                 .err()
                 .unwrap()
                 .code,

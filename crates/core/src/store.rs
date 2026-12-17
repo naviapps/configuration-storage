@@ -403,8 +403,12 @@ impl ConfigurationStore {
             if let Some(row) = current.filter(|row| row.payload == payload) {
                 return Ok(row.generation);
             }
-            let (temporary, generation) =
-                native_snapshot::stage_new(path.parent().unwrap(), &self.configuration, payload)?;
+            let (temporary, generation) = native_snapshot::stage_new(
+                path.parent().unwrap(),
+                &self.configuration,
+                payload,
+                None,
+            )?;
             if self.layout()? != layout
                 || self.selected(layout)?.as_deref() != Some(path.as_path())
                 || Some(self.read_primary(&path, layout, None)?.generation.as_str()) != expected
@@ -830,8 +834,13 @@ impl ConfigurationStore {
         let layout = Layout::Native;
         let directory = self.root().join(layout.backups());
         filesystem::directory(&directory)?;
-        let temporary =
-            native_snapshot::stage_checkpoint(self.root(), &self.configuration, &current)?;
+        let mut digest = Sha256::new();
+        let temporary = native_snapshot::stage_checkpoint(
+            self.root(),
+            &self.configuration,
+            &current,
+            replace.is_none().then_some(&mut digest),
+        )?;
         if let Some(destination) = replace {
             // Ordinary checkpoint rotation replaces only a verified healthy
             // selection. Reconstruction always takes the fresh-file path below.
@@ -842,7 +851,7 @@ impl ConfigurationStore {
             return self.acknowledge_checkpoint(current);
         }
         Self::publish_fresh_snapshot(
-            temporary,
+            (temporary, digest.finalize().into()),
             &directory,
             &self.root().join(layout.active_backup()),
             layout,
@@ -1131,15 +1140,26 @@ impl ConfigurationStore {
             .prefix(filesystem::GENERATION_STAGE_PREFIX)
             .rand_bytes(filesystem::GENERATION_STAGE_RANDOM_LENGTH)
             .tempdir_in(&directory)?;
+        let mut digest = Sha256::new();
         let (temporary, generation) = match unchanged {
             Some(row) => (
-                native_snapshot::stage_checkpoint(staging.path(), &self.configuration, row)?,
+                native_snapshot::stage_checkpoint(
+                    staging.path(),
+                    &self.configuration,
+                    row,
+                    Some(&mut digest),
+                )?,
                 row.generation.clone(),
             ),
-            None => native_snapshot::stage_new(staging.path(), &self.configuration, payload)?,
+            None => native_snapshot::stage_new(
+                staging.path(),
+                &self.configuration,
+                payload,
+                Some(&mut digest),
+            )?,
         };
         Self::publish_fresh_snapshot(
-            temporary,
+            (temporary, digest.finalize().into()),
             &directory,
             &selector,
             layout,
@@ -1195,7 +1215,7 @@ impl ConfigurationStore {
     /// Publish one privately prepared snapshot. Check the caller's approval with the
     /// reservation present, then verify the exact bytes immediately before selection.
     fn publish_fresh_snapshot<T>(
-        temporary: tempfile::TempPath,
+        (temporary, digest): (tempfile::TempPath, [u8; 32]),
         directory: &Path,
         selector: &Path,
         layout: Layout,
@@ -1203,7 +1223,7 @@ impl ConfigurationStore {
         validate: impl FnOnce(&OsStr) -> Result<SelectorPublication, Failure>,
         readback: impl FnOnce(&Path, [u8; 32]) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        let digest = filesystem::file_digest(&temporary)?.ok_or_else(|| Failure::new(changed))?;
+        filesystem::require_staged_file(&temporary, changed)?;
         let id = Uuid::new_v4().to_string();
         let filename = layout.snapshot_filename(&id);
         let candidate = directory.join(&filename);

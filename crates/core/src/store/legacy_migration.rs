@@ -5,6 +5,7 @@ use crate::{
     native_snapshot,
     snapshot::VerifiedSnapshot,
 };
+use sha2::{Digest, Sha256};
 use std::{ffi::OsStr, io, path::Path};
 use uuid::Uuid;
 
@@ -125,9 +126,15 @@ impl ConfigurationStore {
         let reservation = Some(OsStr::new(filename));
         self.require_backup_revision(revision, reservation)?;
         filesystem::directory(&directory)?;
-        let file = native_snapshot::stage_checkpoint(self.root(), &self.configuration, snapshot)?;
-        let expected = filesystem::file_digest(&file)?
-            .ok_or_else(|| Failure::new(ErrorCode::BackupChanged))?;
+        let mut digest = Sha256::new();
+        let file = native_snapshot::stage_checkpoint(
+            self.root(),
+            &self.configuration,
+            snapshot,
+            Some(&mut digest),
+        )?;
+        let expected = digest.finalize().into();
+        filesystem::require_staged_file(&file, ErrorCode::BackupChanged)?;
         // The candidate name binds the exact legacy selector and file family.
         // An interrupted migration may reuse its byte-identical private stage.
         if !filesystem::exists(&candidate)? {

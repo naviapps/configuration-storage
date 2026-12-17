@@ -800,6 +800,12 @@ pub(crate) fn file_digest(path: &Path) -> Result<Option<[u8; 32]>, Failure> {
     Ok(hash_file_bounded(&mut Sha256::new(), path, 0, &mut remaining)?.map(|file| file.digest))
 }
 
+pub(crate) fn require_staged_file(path: &Path, changed: ErrorCode) -> Result<(), Failure> {
+    open_bounded_source(path, MAXIMUM_RAW_RECOVERY_BYTES)?
+        .map(|_| ())
+        .ok_or_else(|| Failure::new(changed))
+}
+
 #[derive(PartialEq, Eq)]
 pub(crate) struct SelectionFingerprint {
     pub digest: [u8; 32],

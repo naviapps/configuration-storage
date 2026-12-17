@@ -84,7 +84,7 @@ fn verify_staged_copy(
     if header != *expected_header {
         return Err(invalid());
     }
-    record::verify_parts(&mut file, &[payload], INVALID)
+    record::verify_parts(&mut file, &[payload], INVALID, None)
 }
 
 /// Reads a bounded regular file without opening, creating or changing any store.

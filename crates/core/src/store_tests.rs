@@ -473,6 +473,50 @@ fn reconstruction_rechecks_the_previous_checkpoint_after_staging_the_new_one() {
 }
 
 #[test]
+fn fresh_publication_rejects_valid_bytes_substituted_after_staging() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(root.path(), "staged.identity.tests");
+    let layout = Layout::Native;
+    let directory = store.root().join(layout.generations());
+    let selector = store.root().join(layout.active_generation());
+    filesystem::directory(&directory).unwrap();
+    let mut digest = Sha256::new();
+    let (stage, _) = native_snapshot::stage_new(
+        store.root(),
+        &store.configuration,
+        b"checked",
+        Some(&mut digest),
+    )
+    .unwrap();
+    let (other, _) =
+        native_snapshot::stage_new(store.root(), &store.configuration, b"outside", None).unwrap();
+    let substituted = fs::read(&other).unwrap();
+    assert_eq!(
+        fs::metadata(&stage).unwrap().len(),
+        substituted.len() as u64
+    );
+    fs::write(&stage, &substituted).unwrap();
+
+    let result: Result<(), Failure> = ConfigurationStore::publish_fresh_snapshot(
+        (stage, digest.finalize().into()),
+        &directory,
+        &selector,
+        layout,
+        ErrorCode::Conflict,
+        |_| Ok(SelectorPublication::Create),
+        |_, _| panic!("substituted snapshot was selected"),
+    );
+    assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+    assert!(!selector.exists());
+    let mut candidates = fs::read_dir(directory).unwrap();
+    assert_eq!(
+        fs::read(candidates.next().unwrap().unwrap().path()).unwrap(),
+        substituted
+    );
+    assert!(candidates.next().is_none());
+}
+
+#[test]
 fn fresh_backup_failure_leaves_a_competing_write_at_the_reserved_path() {
     for rebuild in [false, true] {
         for mutation_phase in [Phase::FreshBackupStaged, Phase::BeforeRotationPublication] {
@@ -1128,7 +1172,8 @@ fn backup_rotation_rejects_staged_destination_aba_without_overwriting_unreviewed
                 .join(Layout::Native.snapshot_filename(&id_b));
             let payload_b = b"only retained unreviewed backup B";
             let (staged_b, _) =
-                native_snapshot::stage_new(store.root(), &store.configuration, payload_b).unwrap();
+                native_snapshot::stage_new(store.root(), &store.configuration, payload_b, None)
+                    .unwrap();
             fs::copy(&staged_b, &path_b).unwrap();
             let raw_b = fs::read(&path_b).unwrap();
             let current = if primary_equals_backup {
@@ -1279,7 +1324,7 @@ fn backup_preparation_rejects_staged_aba_between_revision_and_capture() {
     // boundaries, rather than relying on concurrent timing or host callbacks.
     let payload_b = b"unreviewed backup B";
     let (staged_b, _) =
-        native_snapshot::stage_new(store.root(), &store.configuration, payload_b).unwrap();
+        native_snapshot::stage_new(store.root(), &store.configuration, payload_b, None).unwrap();
     fs::copy(&staged_b, &path).unwrap();
     let captured = store.capture_backup_locked(&revision, None, |_, _, _| ());
     fs::write(&path, &raw_a).unwrap();

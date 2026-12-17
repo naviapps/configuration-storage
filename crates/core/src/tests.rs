@@ -211,7 +211,7 @@ fn replace_payload_without_advancing_nonce(root: &Path, payload: &[u8]) {
     record.checksum = snapshot::payload_digest(payload);
     record.generation =
         snapshot::editing_generation(&configuration.owner, &record.nonce, &record.checksum);
-    let stage = native_snapshot::stage_checkpoint(root, &configuration, &record).unwrap();
+    let stage = native_snapshot::stage_checkpoint(root, &configuration, &record, None).unwrap();
     filesystem::atomic_replace(&stage, &path).unwrap();
 }
 

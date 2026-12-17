@@ -1,5 +1,6 @@
 //! Exact byte checks for store records and portable recovery copies.
 use crate::{ErrorCode, Failure};
+use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 
 pub(crate) fn read_exact(
@@ -25,10 +26,12 @@ pub(crate) fn require_eof(input: &mut impl Read, invalid: ErrorCode) -> Result<(
 }
 
 /// Compare synced bytes with the producer's record without allocating another payload.
+/// When requested, hash the verified bytes during the same read.
 pub(crate) fn verify_parts(
     input: &mut impl Read,
     parts: &[&[u8]],
     invalid: ErrorCode,
+    mut digest: Option<&mut Sha256>,
 ) -> Result<(), Failure> {
     let mut buffer = [0; 64 * 1024];
     for part in parts {
@@ -37,6 +40,9 @@ pub(crate) fn verify_parts(
             read_exact(input, actual, invalid)?;
             if actual != expected {
                 return Err(Failure::new(invalid));
+            }
+            if let Some(digest) = &mut digest {
+                digest.update(actual);
             }
         }
     }
