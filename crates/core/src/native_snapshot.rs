@@ -1,11 +1,15 @@
 //! Versioned store records for native reads and staged publication.
 
 use crate::{
-    Configuration, ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES, filesystem, record,
+    Configuration, ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES, digest_hex, filesystem, record,
     snapshot::{VerifiedSnapshot, editing_generation, payload_digest},
 };
 use sha2::{Digest, Sha256};
-use std::{fs::Metadata, ops::Range, path::Path};
+use std::{
+    fs::{File, Metadata},
+    ops::Range,
+    path::Path,
+};
 use tempfile::TempPath;
 use uuid::Uuid;
 
@@ -60,6 +64,39 @@ pub(crate) fn read_with_metadata(
     path: &Path,
     configuration: &Configuration,
 ) -> Result<(VerifiedSnapshot, Metadata), Failure> {
+    read_record(path, configuration, |file, length| {
+        let mut payload = vec![0; length];
+        record::read_exact(file, &mut payload, INVALID)?;
+        let digest = Sha256::digest(&payload).into();
+        Ok((payload, digest))
+    })
+}
+
+/// Verify the complete record without retaining bytes the caller will not use.
+pub(crate) fn read_generation(
+    path: &Path,
+    configuration: &Configuration,
+) -> Result<String, Failure> {
+    let (record, _) = read_record(path, configuration, |file, mut length| {
+        let mut digest = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        while length != 0 {
+            let count = length.min(buffer.len());
+            let chunk = &mut buffer[..count];
+            record::read_exact(file, chunk, INVALID)?;
+            digest.update(chunk);
+            length -= count;
+        }
+        Ok(((), digest.finalize().into()))
+    })?;
+    Ok(record.generation)
+}
+
+fn read_record<Payload>(
+    path: &Path,
+    configuration: &Configuration,
+    read_payload: impl FnOnce(&mut File, usize) -> Result<(Payload, [u8; 32]), Failure>,
+) -> Result<(VerifiedSnapshot<Payload>, Metadata), Failure> {
     let mut file = filesystem::open_regular(path)?;
     let mut header = [0; HEADER_BYTES];
     record::read_exact(&mut file, &mut header[..PREFIX_BYTES], INVALID)?;
@@ -93,10 +130,9 @@ pub(crate) fn read_with_metadata(
     if metadata.len() != header_length as u64 + length {
         return Err(invalid());
     }
-    let mut payload = vec![0; length as usize];
-    record::read_exact(&mut file, &mut payload, INVALID)?;
+    let (payload, digest) = read_payload(&mut file, length as usize)?;
     record::require_eof(&mut file, INVALID)?;
-    let checksum = payload_digest(&payload);
+    let checksum = digest_hex(digest);
     if &header[CHECKSUM] != checksum.as_bytes() {
         return Err(invalid());
     }
@@ -199,7 +235,9 @@ mod tests {
     }
 
     fn error(path: &Path, configuration: &Configuration) -> ErrorCode {
-        read(path, configuration).err().unwrap().code
+        let code = read(path, configuration).err().unwrap().code;
+        assert_eq!(read_generation(path, configuration).unwrap_err().code, code);
+        code
     }
 
     #[test]
@@ -218,6 +256,7 @@ mod tests {
             );
             let (record, metadata) = read_with_metadata(&path, &configuration).unwrap();
             assert_eq!(record.generation, generation);
+            assert_eq!(read_generation(&path, &configuration).unwrap(), generation);
             assert_eq!(record.payload, payload);
             assert_eq!(record.checksum, payload_digest(payload));
             assert_eq!(
@@ -253,6 +292,10 @@ mod tests {
         );
         let checkpoint = read(&path, &configuration).unwrap();
         assert_eq!(checkpoint.generation, source.generation);
+        assert_eq!(
+            read_generation(&path, &configuration).unwrap(),
+            source.generation
+        );
         assert_eq!(checkpoint.payload, source.payload);
         assert_eq!(checkpoint.nonce, source.nonce);
         assert_eq!(checkpoint.checksum, source.checksum);
@@ -262,7 +305,8 @@ mod tests {
     fn rejects_truncated_appended_and_corrupted_records() {
         let directory = tempfile::tempdir().unwrap();
         let configuration = configuration(directory.path());
-        let (path, _) = stage_new(directory.path(), &configuration, b"payload", None).unwrap();
+        let payload = vec![0xff; 64 * 1024 + 1];
+        let (path, _) = stage_new(directory.path(), &configuration, &payload, None).unwrap();
         let valid = fs::read(&path).unwrap();
         for mutation in [
             0,

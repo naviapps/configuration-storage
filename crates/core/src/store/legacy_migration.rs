@@ -25,7 +25,7 @@ impl ConfigurationStore {
         if layout == Layout::Native && filesystem::exists(&native_selector)? {
             let path = self.backup_path_at(self.root(), Layout::Native)?;
             self.require_clean_backup_path(&path)?;
-            native_snapshot::read(&path, &self.configuration)?;
+            native_snapshot::read_generation(&path, &self.configuration)?;
             return Ok(());
         }
 

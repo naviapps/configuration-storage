@@ -409,10 +409,15 @@ impl ConfigurationStore {
                 payload,
                 None,
             )?;
-            if self.layout()? != layout
-                || self.selected(layout)?.as_deref() != Some(path.as_path())
-                || Some(self.read_primary(&path, layout, None)?.generation.as_str()) != expected
+            #[cfg(test)]
+            tests::phase(tests::Phase::BeforeSaveRevalidation);
+            if self.layout()? != layout || self.selected(layout)?.as_deref() != Some(path.as_path())
             {
+                return Err(Failure::new(changed));
+            }
+            let observed = native_snapshot::read_generation(&path, &self.configuration)
+                .map_err(|error| self.preserve_error(error, &path))?;
+            if Some(observed.as_str()) != expected {
                 return Err(Failure::new(changed));
             }
             filesystem::atomic_replace(&temporary, &path)?;
@@ -973,7 +978,9 @@ impl ConfigurationStore {
             ),
             #[cfg(not(feature = "legacy-sqlite"))]
             Layout::Legacy => Err(Failure::new(ErrorCode::LegacyMigrationRequired)),
-            Layout::Native => native_snapshot::read(&captured, &self.configuration).map(drop),
+            Layout::Native => {
+                native_snapshot::read_generation(&captured, &self.configuration).map(drop)
+            }
         };
         match reviewed {
             Ok(_) => Ok(()),

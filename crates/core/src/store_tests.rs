@@ -4,6 +4,7 @@ use std::cell::RefCell;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
     BeforeOwnedLock,
+    BeforeSaveRevalidation,
     PreparationAdmitted,
     RotationAdmitted,
     CapturePathResolved,
@@ -78,6 +79,42 @@ fn open_legacy_store(
 
 fn backup_path(store: &ConfigurationStore) -> Result<PathBuf, Failure> {
     store.backup_path_at(store.root(), store.backup_revision()?.backup_layout)
+}
+
+#[test]
+fn save_preserves_corruption_that_appears_after_staging() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = open_store(directory.path(), "example.save-revalidation");
+    let generation = store.save_generation(None, b"first").unwrap();
+    let layout = Layout::Native;
+    let path = store.selected(layout).unwrap().unwrap();
+    let selector = store.root().join(layout.active_generation());
+    let selected = fs::read(&selector).unwrap();
+    let mut damaged = fs::read(&path).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    let _clear = ClearPhaseHook;
+    PHASE_HOOK.with(|hook| {
+        let path = path.clone();
+        let damaged = damaged.clone();
+        *hook.borrow_mut() = Some(Box::new(move |phase| {
+            if phase == Phase::BeforeSaveRevalidation {
+                fs::write(&path, &damaged).unwrap();
+            }
+        }));
+    });
+
+    let failure = store
+        .save_generation(Some(&generation), b"second")
+        .unwrap_err();
+
+    assert_eq!(failure.code, ErrorCode::InvalidStoredData);
+    let recovery = failure.recovery_directory.unwrap();
+    assert_eq!(
+        fs::read(recovery.join(path.file_name().unwrap())).unwrap(),
+        damaged
+    );
+    assert_eq!(fs::read(path).unwrap(), damaged);
+    assert_eq!(fs::read(selector).unwrap(), selected);
 }
 
 #[cfg(feature = "legacy-sqlite")]
