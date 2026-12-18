@@ -119,23 +119,28 @@ fn selected_backup_observations_keep_exact_fractional_file_dates() {
     let store = open(fixture.path());
     let snapshot = store.save(None, b"retained backup").unwrap();
     let generation = snapshot.generation.as_deref().unwrap();
-    checkpoint(&store, generation);
+    let published = checkpoint(&store, generation);
     let path = backup_path(fixture.path());
     let original = fs::read(&path).unwrap();
     let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
     for (date, seconds) in [
+        (UNIX_EPOCH - Duration::from_millis(1250), -1.25),
         (UNIX_EPOCH - Duration::from_nanos(100), -1e-7),
+        (UNIX_EPOCH, 0.0),
         (UNIX_EPOCH + Duration::from_nanos(200), 2e-7),
+        (UNIX_EPOCH + Duration::from_millis(1250), 1.25),
     ] {
         file.set_modified(date).unwrap();
         let backup = store.read_backup().unwrap();
         assert_eq!(backup.modified_at, seconds);
         assert_eq!(backup.snapshot, snapshot);
+        assert_eq!(backup.token, published.token);
         assert_eq!(
             store.prepare_backup(generation).unwrap().backup,
             Some(backup)
         );
         assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(store.load().unwrap(), snapshot);
     }
 }
 
@@ -362,7 +367,7 @@ fn backup_created_by_another_handle_invalidates_prepared_absence() {
 }
 
 #[test]
-fn same_snapshot_rebuild_invalidates_older_rotation_preparation() {
+fn same_snapshot_rebuild_invalidates_older_rotation_and_restore_tokens() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let saved = store.save(None, &[42, 0, 254]).unwrap();
@@ -375,6 +380,10 @@ fn same_snapshot_rebuild_invalidates_older_rotation_preparation() {
     let replacement = store.rebuild_backup(generation, &rebuild).unwrap();
     assert_eq!(replacement.snapshot, original.snapshot);
     assert_ne!(replacement.token, original.token);
+    assert_eq!(
+        store.restore_backup(&original.token).unwrap_err().code,
+        ErrorCode::BackupChanged
+    );
     assert_eq!(
         store
             .create_backup(generation, &reviewed.token)
@@ -530,25 +539,46 @@ fn rotation_tokens_are_required_and_distinct_from_restore_and_rebuild_tokens() {
 }
 
 #[test]
-fn prepared_nested_backup_token_restores_the_original_selection() {
+fn backup_restore_tokens_bind_the_reviewed_primary_selection() {
     let fixture = tempfile::tempdir().unwrap();
-    let store = open(fixture.path());
+    let root = fixture.path();
+    let store = open(root);
     let original = store.save(None, b"reviewed original backup").unwrap();
-    checkpoint(&store, original.generation.as_deref().unwrap());
-    let current = store
+    let previous = checkpoint(&store, original.generation.as_deref().unwrap());
+    let path = backup_path(root);
+    let checkpoint_bytes = fs::read(&path).unwrap();
+    let other = open(root);
+    let current = other
         .save(original.generation.as_deref(), b"current primary")
         .unwrap();
-    let preparation = store
-        .prepare_backup(current.generation.as_deref().unwrap())
-        .unwrap();
+    let generation = current.generation.as_deref().unwrap();
+    let primary = primary_path(root);
+    let raw = fs::read(&primary).unwrap();
+
+    assert_eq!(
+        store.restore_backup(&previous.token).unwrap_err().code,
+        ErrorCode::BackupChanged
+    );
+    assert_eq!(primary_path(root), primary);
+    assert_eq!(fs::read(&path).unwrap(), checkpoint_bytes);
+    assert_eq!(store.load().unwrap(), current);
+
+    let observed = store.read_backup().unwrap();
+    assert_ne!(observed.token, previous.token);
+    assert_eq!(observed.snapshot, original);
+    let preparation = store.prepare_backup(generation).unwrap();
     let backup = preparation.backup.unwrap();
-    assert_eq!(backup.snapshot, original);
+    assert_eq!(backup, observed);
     assert_eq!(
         store.restore_backup(&preparation.token).unwrap_err().code,
         ErrorCode::BackupChanged
     );
-    let primary = primary_path(fixture.path());
-    let raw = fs::read(&primary).unwrap();
+    assert_eq!(
+        other.save(Some(generation), b"current primary").unwrap(),
+        current
+    );
+    assert_eq!(store.read_backup().unwrap(), observed);
+
     // The nested token binds the live original selection, not the temporary copy
     // used to capture its payload during preparation.
     let restored = store.restore_backup(&backup.token).unwrap();
@@ -556,7 +586,16 @@ fn prepared_nested_backup_token_restores_the_original_selection() {
     assert_ne!(restored.generation, original.generation);
     assert_ne!(restored.generation, current.generation);
     assert_eq!(store.load().unwrap(), restored);
-    assert_eq!(fs::read(primary).unwrap(), raw);
+    assert_ne!(primary_path(root), primary);
+    assert_eq!(fs::read(&primary).unwrap(), raw);
+    assert_eq!(fs::read(&path).unwrap(), checkpoint_bytes);
+    assert_eq!(
+        other
+            .save(Some(generation), b"stale edit")
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
 }
 
 #[test]
@@ -677,6 +716,7 @@ fn successful_rotation_retires_old_review_but_retains_restore_separation() {
     let current = store.save(first.generation.as_deref(), b"current").unwrap();
     let generation = current.generation.as_deref().unwrap();
     let preparation = store.prepare_backup(generation).unwrap();
+    let previous = preparation.backup.unwrap();
     let rotated = store.create_backup(generation, &preparation.token).unwrap();
     assert_eq!(rotated.snapshot, current);
     assert_eq!(
@@ -686,8 +726,13 @@ fn successful_rotation_retires_old_review_but_retains_restore_separation() {
             .code,
         ErrorCode::BackupChanged
     );
+    assert_eq!(
+        store.restore_backup(&previous.token).unwrap_err().code,
+        ErrorCode::BackupChanged
+    );
     assert_ne!(rotated.token, preparation.token);
     assert_eq!(store.read_backup().unwrap(), rotated);
+    assert_eq!(store.load().unwrap(), current);
 }
 
 #[test]
