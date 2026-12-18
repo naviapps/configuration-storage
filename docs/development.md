@@ -55,8 +55,10 @@ need ARM64-hosted MSVC and x64 emulation.
 ## Maintainer distribution checks
 
 [sdk-tooling.toml](../sdk-tooling.toml) pins SDK Tooling and declares the local
-and hosted distribution plans. Run `mise run check-distribution` on macOS or
-Windows to check the locked Rust source and the independent Git client.
+and hosted distribution plans. Run `mise run check-distribution` for the
+independent Git client, repository-wide lint on macOS, and locked workspace
+tests with `legacy-sqlite` on Windows x64. Use the SDK workflow for the source
+checks at the same commit.
 
 The [public SDK Tooling workflow](https://github.com/naviapps/sdk-tooling/actions/workflows/check-sdk-distribution.yml)
 runs the Rust distribution plans on macOS and Windows x64. Dispatch it with
