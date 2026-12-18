@@ -27,7 +27,9 @@ select macOS, Windows or both.
 
 ## Independent Rust client
 
-In a clean, committed checkout, run the independent Git dependency check:
+In a clean, committed checkout, prepare the [pinned registry helper's locked
+dependencies](https://github.com/naviapps/sdk-tooling/blob/main/docs/REFERENCE.md#git-and-registry-rust-packages)
+in the producer Cargo home before running the independent Git dependency check:
 
 ```sh
 mise run sdk-tooling -- rust-c-consumers --language rust
