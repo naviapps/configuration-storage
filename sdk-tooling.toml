@@ -1,5 +1,5 @@
 [tooling]
-revision = "3fa180b084649756797c232390a84cc1b2a5d85d"
+revision = "c0951073441319913243ae2a7c9e4ae7fb4b2bf5"
 
 [checks.rust_c]
 git_url = "https://github.com/naviapps/configuration-storage.git"
@@ -8,13 +8,6 @@ rust_packages = ["configuration-storage"]
 [distribution.macos]
 commands = [
   ["sdk-tooling", "quality", "check"],
-  [
-    "cargo",
-    "fetch",
-    "--locked",
-    "--manifest-path",
-    "{tooling-rust}/crates/cargo-registry/Cargo.toml",
-  ],
   ["sdk-tooling", "rust-c-consumers", "--language", "rust"],
 ]
 
@@ -33,13 +26,6 @@ commands = [
     "--offline",
     "--target",
     "x86_64-pc-windows-msvc",
-  ],
-  [
-    "cargo",
-    "fetch",
-    "--locked",
-    "--manifest-path",
-    "{tooling-rust}/crates/cargo-registry/Cargo.toml",
   ],
   ["sdk-tooling", "rust-c-consumers", "--language", "rust", "--windows-architecture", "x64"],
 ]
