@@ -82,11 +82,11 @@ fn run(args: &[OsString], mut stdout: impl Write) -> Result<(), Box<dyn Error>> 
             let destination =
                 RecoveryDestination::resolve(&store.configuration().directory, output, false)?;
             let candidate = store.read_snapshot_candidate(id)?;
-            let payload = candidate
-                .snapshot
-                .payload
-                .ok_or_else(|| input_error("Candidate does not contain a snapshot"))?;
-            destination.create_copy::<Box<dyn Error>>(&payload, maximum, || Ok(()))?;
+            destination.create_copy::<Box<dyn Error>>(
+                &candidate.snapshot.payload,
+                maximum,
+                || Ok(()),
+            )?;
         }
     }
     Ok(())

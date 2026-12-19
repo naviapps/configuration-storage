@@ -1,13 +1,13 @@
 //! Verified opaque snapshot bytes and their editing identity.
 
-use crate::{Snapshot, digest_hex, hash_length_prefixed};
+use crate::{InitializedSnapshot, digest_hex, hash_length_prefixed};
 use sha2::{Digest, Sha256};
 
-impl Snapshot {
-    pub(crate) fn initialized(generation: String, payload: impl Into<Vec<u8>>) -> Self {
+impl InitializedSnapshot {
+    pub(crate) fn new(generation: String, payload: impl Into<Vec<u8>>) -> Self {
         Self {
-            generation: Some(generation),
-            payload: Some(payload.into()),
+            generation,
+            payload: payload.into(),
         }
     }
 }
@@ -35,8 +35,8 @@ pub(crate) struct VerifiedSnapshot<Payload = Vec<u8>> {
 }
 
 impl<Payload: Into<Vec<u8>>> VerifiedSnapshot<Payload> {
-    pub(crate) fn into_snapshot(self) -> Snapshot {
-        Snapshot::initialized(self.generation, self.payload)
+    pub(crate) fn into_snapshot(self) -> InitializedSnapshot {
+        InitializedSnapshot::new(self.generation, self.payload)
     }
 }
 

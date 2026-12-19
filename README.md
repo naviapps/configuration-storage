@@ -35,7 +35,7 @@ decisions.
 ## Explicit writes
 
 ```rust
-use configuration_storage::{Configuration, ConfigurationStore};
+use configuration_storage::{Configuration, ConfigurationStore, Snapshot};
 
 let store = ConfigurationStore::open(Configuration {
     directory: storage_directory,
@@ -43,8 +43,15 @@ let store = ConfigurationStore::open(Configuration {
     maximum_payload_bytes: 16 * 1024 * 1024,
 })?;
 let editing_base = store.load()?;
-// The host validates editing_base.payload and produces encoded_draft.
-let saved = store.save(editing_base.generation.as_deref(), &encoded_draft)?;
+let expected_generation = match &editing_base {
+    Snapshot::Uninitialized => None,
+    Snapshot::Initialized(snapshot) => {
+        // The host validates snapshot.payload before editing.
+        Some(snapshot.generation.as_str())
+    }
+};
+// The host produces encoded_draft from the editing base.
+let saved = store.save(expected_generation, &encoded_draft)?;
 ```
 
 Call `save_generation` when the host already retains the encoded draft and
@@ -70,10 +77,11 @@ subsequent operations.
 An absent root reports `StoreMissing`; an unclaimed or foreign root reports
 `OwnerMismatch`.
 
-An uninitialized `Snapshot` has `None` for both `generation` and `payload`.
-An initialized empty payload has a generation and `Some(Vec::new())`. Keep
-the generation associated with the snapshot being edited and pass it unchanged
-to `save`. Use `None` only to initialize a store. A stale generation reports
+`load` returns `Snapshot::Uninitialized` or `Snapshot::Initialized` with an
+`InitializedSnapshot` containing the generation and payload. An empty payload
+is still initialized. Saves, restores, verified backup and recovery candidate
+reads return initialized snapshots. Keep the generation associated with the
+snapshot being edited and pass it unchanged to `save`. Use `None` only to initialize a store. A stale generation reports
 `Conflict`. Observing a later `load` leaves the host's editing baseline
 unchanged. The opaque generation binds the stored write UUID, owner and
 verified payload digest. Saving identical bytes with the current generation

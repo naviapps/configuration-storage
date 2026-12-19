@@ -10,18 +10,12 @@ fn main() {
         maximum_payload_bytes: 4096,
     };
     let writer = ConfigurationStore::open(configuration.clone()).unwrap();
-    assert_eq!(
-        writer.load().unwrap(),
-        Snapshot {
-            generation: None,
-            payload: None,
-        }
-    );
+    assert_eq!(writer.load().unwrap(), Snapshot::Uninitialized);
 
     let initial = [0, 0xff, 0x80, 0];
     let first = writer.save(None, &initial).unwrap();
-    assert_eq!(first.payload.as_deref(), Some(initial.as_slice()));
-    let generation = first.generation.as_deref().expect("initialized generation");
+    assert_eq!(first.payload.as_slice(), initial.as_slice());
+    let generation = first.generation.as_str();
     let preparation = writer.prepare_backup(generation).unwrap();
     assert!(preparation.backup.is_none());
     let first_backup = writer
@@ -32,11 +26,14 @@ fn main() {
     assert_eq!(old_review.backup.unwrap(), first_backup);
 
     let reopened = ConfigurationStore::open(configuration).unwrap();
-    assert_eq!(reopened.load().unwrap(), first);
+    assert_eq!(
+        reopened.load().unwrap(),
+        Snapshot::Initialized(first.clone())
+    );
     let replacement = [0xff, 0, 0x7f, 1];
     let latest = reopened.save(Some(generation), &replacement).unwrap();
-    assert_eq!(latest.payload.as_deref(), Some(replacement.as_slice()));
-    assert!(latest.generation.is_some());
+    assert_eq!(latest.payload.as_slice(), replacement.as_slice());
+    assert!(!latest.generation.is_empty());
     assert_ne!(latest.generation, first.generation);
     assert_eq!(
         writer
@@ -45,7 +42,7 @@ fn main() {
             .code,
         ErrorCode::BackupChanged
     );
-    let latest_generation = latest.generation.as_deref().unwrap();
+    let latest_generation = latest.generation.as_str();
     let reviewed = writer.prepare_backup(latest_generation).unwrap();
     assert_eq!(reviewed.backup.unwrap().snapshot.payload, first.payload);
     assert_eq!(
@@ -58,7 +55,10 @@ fn main() {
 
     let stale = writer.save(Some(generation), b"stale").unwrap_err();
     assert_eq!(stale.code, ErrorCode::Conflict);
-    assert_eq!(writer.load().unwrap(), latest);
+    assert_eq!(
+        writer.load().unwrap(),
+        Snapshot::Initialized(latest.clone())
+    );
     println!(
         "Standalone Rust Git ConfigurationStorage consumer passed opaque bytes, generation conflict and reviewed backup rotation."
     );

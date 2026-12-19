@@ -1,3 +1,4 @@
+use configuration_storage::Snapshot;
 #[cfg(feature = "legacy-sqlite")]
 #[path = "fixtures/legacy.rs"]
 mod legacy;
@@ -120,14 +121,14 @@ fn new_writes_and_checkpoints_select_native_snapshots() {
     let root = directory.path();
     let store = ConfigurationStore::open(configuration(root)).unwrap();
     let saved = store.save(None, b"first\0payload").unwrap();
-    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
     assert_eq!(
         fs::read(root.join("store-owner")).unwrap(),
         format!("v2:{OWNER}").as_bytes()
     );
     assert!(root.join("store.lock").is_file());
     let primary = selected_native(root, "active-generation-v2", "GenerationsV2");
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     let preparation = store.prepare_backup(generation).unwrap();
     assert!(preparation.backup.is_none());
     assert_eq!(
@@ -145,7 +146,10 @@ fn new_writes_and_checkpoints_select_native_snapshots() {
     assert!(!root.join("active-generation").exists());
     assert!(!root.join("active-backup").exists());
     let reopened = ConfigurationStore::open_existing(configuration(root)).unwrap();
-    assert_eq!(reopened.load().unwrap(), saved);
+    assert_eq!(
+        reopened.load().unwrap(),
+        Snapshot::Initialized(saved.clone())
+    );
     assert_eq!(reopened.read_backup().unwrap().snapshot, saved);
 }
 
@@ -167,9 +171,11 @@ fn ordinary_checkpoint_rotation_requires_explicit_migration() {
     let backup_family = family_bytes(&backup);
 
     let store = ConfigurationStore::open_existing(configuration(root)).unwrap();
-    let original = store.load().unwrap();
+    let Snapshot::Initialized(original) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
     let old_backup = store.read_backup().unwrap();
-    let generation = original.generation.as_deref().unwrap();
+    let generation = original.generation.as_str();
     let review = store.prepare_backup(generation).unwrap();
     assert_eq!(review.backup.unwrap(), old_backup);
     assert_eq!(
@@ -206,7 +212,10 @@ fn ordinary_checkpoint_rotation_requires_explicit_migration() {
     let review = store.prepare_backup(generation).unwrap();
     let checkpoint = store.create_backup(generation, &review.token).unwrap();
     assert_eq!(checkpoint.snapshot, original);
-    assert_eq!(store.load().unwrap(), original);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(original.clone())
+    );
     assert_eq!(store.read_backup().unwrap(), checkpoint);
     assert_ne!(checkpoint.token, old_backup.token);
     assert_eq!(
@@ -259,14 +268,16 @@ fn wal_upgrade_keeps_the_sqlite_family_and_legacy_backup_intact() {
 
     let stale = ConfigurationStore::open_existing(configuration(root)).unwrap();
     let writer = ConfigurationStore::open(configuration(root)).unwrap();
-    let loaded = writer.load().unwrap();
-    assert_eq!(loaded.payload.as_deref(), Some(committed.as_slice()));
-    let old_generation = loaded.generation.as_deref().unwrap();
+    let Snapshot::Initialized(loaded) = writer.load().unwrap() else {
+        panic!("expected initialized store");
+    };
+    assert_eq!(loaded.payload.as_slice(), committed.as_slice());
+    let old_generation = loaded.generation.as_str();
     let stale_restore = stale.prepare_restore(b"stale restore").unwrap();
     let old_backup = writer.read_backup().unwrap().snapshot;
     assert_eq!(
-        old_backup.payload.as_deref(),
-        Some(&b"legacy checkpoint\0\xfe"[..])
+        old_backup.payload.as_slice(),
+        &b"legacy checkpoint\0\xfe"[..]
     );
     assert_eq!(
         writer
@@ -291,7 +302,10 @@ fn wal_upgrade_keeps_the_sqlite_family_and_legacy_backup_intact() {
     assert_family_unchanged(&backup_path, &backup_family);
 
     writer.migrate_legacy().unwrap();
-    assert_eq!(writer.load().unwrap(), loaded);
+    assert_eq!(
+        writer.load().unwrap(),
+        Snapshot::Initialized(loaded.clone())
+    );
     let saved = writer
         .save(Some(old_generation), b"first native edit")
         .unwrap();
@@ -316,13 +330,13 @@ fn wal_upgrade_keeps_the_sqlite_family_and_legacy_backup_intact() {
             .code,
         ErrorCode::RestoreChanged
     );
-    assert_eq!(writer.load().unwrap(), saved);
+    assert_eq!(writer.load().unwrap(), Snapshot::Initialized(saved.clone()));
     assert_eq!(
         native,
         selected_native(root, "active-generation-v2", "GenerationsV2")
     );
 
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     let preparation = writer.prepare_backup(generation).unwrap();
     assert_eq!(preparation.backup.unwrap().snapshot, old_backup);
     let native_backup = writer
@@ -378,17 +392,22 @@ fn restoring_a_legacy_backup_recovers_a_hot_journal_on_a_copy() {
     let backup_family = family_bytes(&backup_path);
 
     let store = ConfigurationStore::open_existing(configuration(root)).unwrap();
-    let before = store.load().unwrap();
-    assert_eq!(before.payload.as_deref(), Some(committed.as_slice()));
+    let Snapshot::Initialized(before) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
+    assert_eq!(before.payload.as_slice(), committed.as_slice());
     let backup = store.read_backup().unwrap();
-    assert_eq!(backup.snapshot.payload.as_deref(), Some(rescued.as_slice()));
+    assert_eq!(backup.snapshot.payload.as_slice(), rescued.as_slice());
     assert_upgrade_has_not_started(root);
     assert_family_unchanged(&database, &original);
 
     let restored = store.restore_backup(&backup.token).unwrap();
-    assert_eq!(restored.payload.as_deref(), Some(rescued.as_slice()));
+    assert_eq!(restored.payload.as_slice(), rescued.as_slice());
     assert_ne!(restored.generation, before.generation);
-    assert_eq!(store.load().unwrap(), restored);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(restored.clone())
+    );
     selected_native(root, "active-generation-v2", "GenerationsV2");
     assert!(!root.join("active-backup-v2").exists());
     assert_eq!(
@@ -449,16 +468,15 @@ fn explicit_upgrade_keeps_distinct_wal_and_hot_rollback_snapshots() {
     database.close().unwrap();
 
     let store = ConfigurationStore::open_existing(configuration(root)).unwrap();
-    let loaded = store.load().unwrap();
+    let Snapshot::Initialized(loaded) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
     let retained = store
         .read_snapshot_candidate(&format!("backup:{LEGACY_BACKUP_ID}"))
         .unwrap()
         .snapshot;
-    assert_eq!(loaded.payload.as_deref(), Some(current.as_slice()));
-    assert_eq!(
-        retained.payload.as_deref(),
-        Some(original_checkpoint.as_slice())
-    );
+    assert_eq!(loaded.payload.as_slice(), current.as_slice());
+    assert_eq!(retained.payload.as_slice(), original_checkpoint.as_slice());
 
     let competing = fs::OpenOptions::new()
         .read(true)
@@ -471,7 +489,7 @@ fn explicit_upgrade_keeps_distinct_wal_and_hot_rollback_snapshots() {
     assert_upgrade_has_not_started(root);
 
     store.migrate_legacy().unwrap();
-    assert_eq!(store.load().unwrap(), loaded);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(loaded.clone()));
     assert_eq!(store.read_backup().unwrap().snapshot, retained);
     let native_primary = selected_native(root, "active-generation-v2", "GenerationsV2");
     let native_backup = selected_native(root, "active-backup-v2", "BackupsV2");
@@ -544,7 +562,7 @@ fn explicit_upgrade_handles_empty_legacy_roots_and_metadata_only_backups() {
     fs::write(blank_root.join("store.lock"), []).unwrap();
     let blank = ConfigurationStore::open_existing(configuration(blank_root)).unwrap();
     blank.migrate_legacy().unwrap();
-    assert_eq!(blank.load().unwrap().payload, None);
+    assert_eq!(blank.load().unwrap(), Snapshot::Uninitialized);
     blank.save(None, b"first explicit settings").unwrap();
 
     let directory = tempfile::tempdir().unwrap();
@@ -560,7 +578,10 @@ fn explicit_upgrade_handles_empty_legacy_roots_and_metadata_only_backups() {
     let store = ConfigurationStore::open_existing(configuration(root)).unwrap();
     store.migrate_legacy().unwrap();
     assert!(!root.join("active-backup-v2").exists());
-    let generation = store.load().unwrap().generation.unwrap();
+    let Snapshot::Initialized(snapshot) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
+    let generation = snapshot.generation;
     let preparation = store.prepare_backup(&generation).unwrap();
     assert!(preparation.backup.is_none());
     store

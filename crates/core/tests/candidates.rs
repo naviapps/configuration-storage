@@ -3,10 +3,10 @@
 mod legacy;
 
 use configuration_storage::{
-    Configuration, ConfigurationStore, ErrorCode, MAXIMUM_CANDIDATES_PER_PAGE,
+    Configuration, ConfigurationStore, ErrorCode, MAXIMUM_CANDIDATES_PER_PAGE, Snapshot,
 };
 #[cfg(feature = "legacy-sqlite")]
-use configuration_storage::{MAXIMUM_RAW_RECOVERY_BYTES, Snapshot};
+use configuration_storage::{InitializedSnapshot, MAXIMUM_RAW_RECOVERY_BYTES};
 #[cfg(feature = "legacy-sqlite")]
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::{
@@ -39,7 +39,10 @@ fn uninitialized_legacy(root: &Path) -> ConfigurationStore {
 }
 
 #[cfg(feature = "legacy-sqlite")]
-fn legacy_fixture(root: &Path, payload: &[u8]) -> (ConfigurationStore, String, Snapshot) {
+fn legacy_fixture(
+    root: &Path,
+    payload: &[u8],
+) -> (ConfigurationStore, String, InitializedSnapshot) {
     let store = uninitialized_legacy(root);
     let id = Uuid::new_v4().to_string();
     fs::create_dir(root.join("Generations")).unwrap();
@@ -52,8 +55,10 @@ fn legacy_fixture(root: &Path, payload: &[u8]) -> (ConfigurationStore, String, S
     .close()
     .unwrap();
     fs::write(root.join("active-generation"), &id).unwrap();
-    let saved = store.load().unwrap();
-    assert_eq!(saved.payload.as_deref(), Some(payload));
+    let Snapshot::Initialized(saved) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
+    assert_eq!(saved.payload.as_slice(), payload);
     (store, id, saved)
 }
 
@@ -168,7 +173,7 @@ fn live_and_copied_super_journal_references_are_refused_without_changing_evidenc
         );
         assert_eq!(
             writer
-                .save(saved.generation.as_deref(), b"new edit")
+                .save(Some(saved.generation.as_str()), b"new edit")
                 .unwrap_err()
                 .code,
             ErrorCode::LegacyMigrationRequired
@@ -191,7 +196,7 @@ fn empty_inspection_does_not_initialize_or_select_data() {
             .code,
         ErrorCode::SnapshotCandidateMissing
     );
-    assert!(writer.load().unwrap().payload.is_none());
+    assert_eq!(writer.load().unwrap(), Snapshot::Uninitialized);
     assert!(!root.path().join("GenerationsV2").exists());
     assert!(!root.path().join("Recovery").exists());
 }
@@ -219,7 +224,7 @@ fn summary_pages_advance_past_unreadable_and_rejected_candidates() {
 
     let last = writer
         .summarize_snapshot_candidates(1, first.next_cursor.as_deref(), Some(Generation), |bytes| {
-            assert_eq!(writer.load().unwrap(), saved);
+            assert_eq!(writer.load().unwrap(), Snapshot::Initialized(saved.clone()));
             Some(bytes.len())
         })
         .unwrap();
@@ -228,7 +233,7 @@ fn summary_pages_advance_past_unreadable_and_rejected_candidates() {
     };
     assert!(!last.skipped && last.next_cursor.is_none());
     assert_eq!(entry.id, stored_id);
-    assert_eq!(Some(&entry.generation), saved.generation.as_ref());
+    assert_eq!(entry.generation, saved.generation);
     assert_eq!(entry.summary, b"application data".len());
 
     let rejected = writer
@@ -253,9 +258,9 @@ fn retained_latest_bytes_can_be_reviewed_and_explicitly_restored_again() {
     let root = tempfile::tempdir().unwrap();
     let writer = store(root.path());
     let first = writer.save(None, b"previous checkpoint").unwrap();
-    checkpoint(&writer, first.generation.as_deref().unwrap()).unwrap();
+    checkpoint(&writer, first.generation.as_str()).unwrap();
     let latest = writer
-        .save(first.generation.as_deref(), &[128, 0, 66, 254])
+        .save(Some(first.generation.as_str()), &[128, 0, 66, 254])
         .unwrap();
     let retained = selected(root.path());
     let original_path = path(root.path(), &retained);
@@ -321,10 +326,13 @@ fn retained_latest_bytes_can_be_reviewed_and_explicitly_restored_again() {
         assert_eq!(selected(root.path()), current);
         unchanged(&original);
     }
-    assert_eq!(writer.load().unwrap(), restored);
+    assert_eq!(
+        writer.load().unwrap(),
+        Snapshot::Initialized(restored.clone())
+    );
     assert_eq!(
         writer
-            .save(latest.generation.as_deref(), b"stale writer")
+            .save(Some(latest.generation.as_str()), b"stale writer")
             .unwrap_err()
             .code,
         ErrorCode::Conflict
@@ -344,9 +352,12 @@ fn retained_latest_bytes_can_be_reviewed_and_explicitly_restored_again() {
     let review = writer
         .prepare_snapshot_candidate_restore(&entry.id, &entry.generation, entry.modified_at)
         .unwrap();
-    assert_eq!(Some(&review.payload), latest.payload.as_ref());
+    assert_eq!(review.payload, latest.payload);
     assert_eq!(selected(root.path()), current);
-    assert_eq!(writer.load().unwrap(), restored);
+    assert_eq!(
+        writer.load().unwrap(),
+        Snapshot::Initialized(restored.clone())
+    );
     unchanged(&original);
     let recovered = writer
         .restore_snapshot(&review.payload, &review.token)
@@ -354,7 +365,10 @@ fn retained_latest_bytes_can_be_reviewed_and_explicitly_restored_again() {
     assert_eq!(recovered.payload, latest.payload);
     assert_ne!(recovered.generation, latest.generation);
     assert_ne!(recovered.generation, restored.generation);
-    assert_eq!(store(root.path()).load().unwrap(), recovered);
+    assert_eq!(
+        store(root.path()).load().unwrap(),
+        Snapshot::Initialized(recovered.clone())
+    );
     unchanged(&original);
 }
 
@@ -364,23 +378,23 @@ fn inspection_holds_the_read_bytes_without_advancing_a_writer_baseline() {
     let original_writer = store(root.path());
     let first = original_writer.save(None, &[1]).unwrap();
     let writer = store(root.path());
-    let second = writer.save(first.generation.as_deref(), &[]).unwrap();
+    let second = writer.save(Some(first.generation.as_str()), &[]).unwrap();
     let id = selected(root.path());
     let held = original_writer.read_snapshot_candidate(&id).unwrap();
     assert_eq!(held.snapshot, second);
-    let generation = held.snapshot.generation.as_deref().unwrap();
+    let generation = held.snapshot.generation.as_str();
     let review = original_writer
         .prepare_snapshot_candidate_restore(&id, generation, held.modified_at)
         .unwrap();
     assert!(review.payload.is_empty());
     assert_eq!(
         original_writer
-            .save(first.generation.as_deref(), &[3])
+            .save(Some(first.generation.as_str()), &[3])
             .unwrap_err()
             .code,
         ErrorCode::Conflict
     );
-    let newer = writer.save(second.generation.as_deref(), &[4]).unwrap();
+    let newer = writer.save(Some(second.generation.as_str()), &[4]).unwrap();
     let reread = original_writer.read_snapshot_candidate(&id).unwrap();
     assert_eq!(reread.id, held.id);
     assert_eq!(reread.snapshot, newer);
@@ -400,7 +414,10 @@ fn inspection_holds_the_read_bytes_without_advancing_a_writer_baseline() {
             .code,
         ErrorCode::RestoreChanged
     );
-    assert_eq!(original_writer.load().unwrap(), newer);
+    assert_eq!(
+        original_writer.load().unwrap(),
+        Snapshot::Initialized(newer.clone())
+    );
 }
 
 #[test]
@@ -549,7 +566,7 @@ fn invalid_ids_limits_and_missing_files_never_escape_the_managed_directory() {
         ErrorCode::SnapshotCandidateMissing
     );
     assert!(!root.path().join("Recovery").exists());
-    assert!(saved.payload.is_some());
+    assert_eq!(saved.payload, b"accepted");
 }
 
 #[cfg(feature = "legacy-sqlite")]
@@ -591,7 +608,7 @@ fn corrupt_foreign_and_future_candidates_do_not_poison_other_references() {
             expected
         );
         unchanged(&original);
-        assert_eq!(writer.load().unwrap(), saved);
+        assert_eq!(writer.load().unwrap(), Snapshot::Initialized(saved.clone()));
     }
     assert!(!root.path().join("Recovery").exists());
 }
@@ -622,7 +639,7 @@ fn inspection_reads_committed_wal_without_touching_any_original_family_member() 
             .any(|(p, _)| p.to_string_lossy().ends_with("-wal"))
     );
     let read = writer.read_snapshot_candidate(&id).unwrap();
-    assert_eq!(read.snapshot.payload.as_deref(), Some(payload.as_slice()));
+    assert_eq!(read.snapshot.payload.as_slice(), payload.as_slice());
     unchanged(&original);
     assert!(!root.path().join("Recovery").exists());
     db.close().unwrap();
@@ -710,7 +727,7 @@ fn inspection_obeys_the_existing_root_lock() {
         writer
             .prepare_snapshot_candidate_restore(
                 &id,
-                saved.generation.as_deref().unwrap(),
+                saved.generation.as_str(),
                 candidate.modified_at,
             )
             .unwrap_err()
@@ -738,9 +755,9 @@ fn read_only_existing_lock_keeps_managed_inspection_available_and_exclusive() {
     let writer = store(root.path());
     let configuration = writer.configuration().clone();
     let older = writer.save(None, b"checkpoint fixture").unwrap();
-    let backup = checkpoint(&writer, older.generation.as_deref().unwrap()).unwrap();
+    let backup = checkpoint(&writer, older.generation.as_str()).unwrap();
     let saved = writer
-        .save(older.generation.as_deref(), b"current fixture")
+        .save(Some(older.generation.as_str()), b"current fixture")
         .unwrap();
     let active = selected(root.path());
     let checkpoint = fs::read_to_string(root.path().join("active-backup-v2")).unwrap();
@@ -870,12 +887,14 @@ fn retained_backup_can_restore_when_primary_and_selected_backup_are_damaged() {
     let root = tempfile::tempdir().unwrap();
     let writer = store(root.path());
     let a = writer.save(None, b"retained A").unwrap();
-    checkpoint(&writer, a.generation.as_deref().unwrap()).unwrap();
+    checkpoint(&writer, a.generation.as_str()).unwrap();
     let marker = root.path().join("active-backup-v2");
     let old_stem = fs::read_to_string(&marker).unwrap();
     let old_backup = native_backup_path(root.path(), &old_stem);
-    let b = writer.save(a.generation.as_deref(), b"current B").unwrap();
-    let generation = b.generation.as_deref().unwrap();
+    let b = writer
+        .save(Some(a.generation.as_str()), b"current B")
+        .unwrap();
+    let generation = b.generation.as_str();
     let review = writer.prepare_backup_rebuild(generation).unwrap();
     writer.rebuild_backup(generation, &review).unwrap();
     let new_stem = fs::read_to_string(&marker).unwrap();
@@ -920,15 +939,18 @@ fn retained_backup_can_restore_when_primary_and_selected_backup_are_damaged() {
     let review = writer
         .prepare_snapshot_candidate_restore(
             &old.id,
-            recovered.snapshot.generation.as_deref().unwrap(),
+            recovered.snapshot.generation.as_str(),
             recovered.modified_at,
         )
         .unwrap();
     let restored = writer
         .restore_snapshot(&review.payload, &review.token)
         .unwrap();
-    assert_eq!(writer.load().unwrap(), restored);
-    assert_eq!(restored.payload, Some(review.payload));
+    assert_eq!(
+        writer.load().unwrap(),
+        Snapshot::Initialized(restored.clone())
+    );
+    assert_eq!(restored.payload, review.payload);
     assert_eq!(family(&old_backup), original);
     assert_eq!(fs::read(&damaged_primary).unwrap(), b"damaged primary");
     assert_eq!(fs::read(&damaged_backup).unwrap(), b"damaged backup");
@@ -953,7 +975,7 @@ fn fixed_name_backup_remains_inspectable_after_rebuild_and_selector_damage() {
     let reference = page.candidates.iter().find(|c| c.source == Backup).unwrap();
     assert_eq!(reference.is_selected, Some(true));
     let primary = writer
-        .save(saved.generation.as_deref(), b"native bytes")
+        .save(Some(saved.generation.as_str()), b"native bytes")
         .unwrap();
     assert_eq!(writer.read_backup().unwrap().snapshot, saved);
     assert_eq!(
@@ -963,7 +985,7 @@ fn fixed_name_backup_remains_inspectable_after_rebuild_and_selector_damage() {
             .is_selected,
         Some(true)
     );
-    let generation = primary.generation.as_deref().unwrap();
+    let generation = primary.generation.as_str();
     let token = writer.prepare_backup_rebuild(generation).unwrap();
     writer.rebuild_backup(generation, &token).unwrap();
     assert_eq!(
@@ -1005,7 +1027,7 @@ fn migration_exposes_verified_history_through_one_ordered_cursor() {
     let root = tempfile::tempdir().unwrap();
     let (writer, old_id, old_snapshot) = legacy_fixture(root.path(), &[0, 128, 255]);
     let original = family(&path(root.path(), &old_id));
-    let old_generation = old_snapshot.generation.as_deref().unwrap();
+    let old_generation = old_snapshot.generation.as_str();
     let old_candidate = writer.read_snapshot_candidate(&old_id).unwrap();
     let held_review = writer
         .prepare_snapshot_candidate_restore(&old_id, old_generation, old_candidate.modified_at)
@@ -1073,7 +1095,10 @@ fn migration_exposes_verified_history_through_one_ordered_cursor() {
     assert_eq!(restored.payload, old_snapshot.payload);
     assert_ne!(restored.generation, old_snapshot.generation);
     assert_ne!(restored.generation, newer.generation);
-    assert_eq!(store(root.path()).load().unwrap(), restored);
+    assert_eq!(
+        store(root.path()).load().unwrap(),
+        Snapshot::Initialized(restored.clone())
+    );
     unchanged(&original);
 }
 
@@ -1089,7 +1114,7 @@ fn unreadable_selector_is_advisory_only_for_candidate_inspection() {
         let root = tempfile::tempdir().unwrap();
         let writer = store(root.path());
         let saved = writer.save(None, b"verified candidate").unwrap();
-        checkpoint(&writer, saved.generation.as_deref().unwrap()).unwrap();
+        checkpoint(&writer, saved.generation.as_str()).unwrap();
         let marker = root.path().join(marker_name);
         let bytes = fs::read(&marker).unwrap();
 

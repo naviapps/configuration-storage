@@ -1,3 +1,4 @@
+use configuration_storage::Snapshot;
 use configuration_storage::{
     Configuration, ConfigurationStore, ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES,
     RecoveryDestination, create_recovery_copy, read_recovery_copy,
@@ -57,9 +58,7 @@ fn first_save_retries_after_abandoned_private_staging() {
     fs::write(&snapshot, b"interrupted snapshot bytes").unwrap();
     let evidence = fs::read(&snapshot).unwrap();
 
-    let before = writer.load().unwrap();
-    assert_eq!(before.generation, None);
-    assert_eq!(before.payload, None);
+    assert_eq!(writer.load().unwrap(), Snapshot::Uninitialized);
     assert!(
         writer
             .list_snapshot_candidates(64, None, None)
@@ -69,11 +68,11 @@ fn first_save_retries_after_abandoned_private_staging() {
     );
     let saved = writer.save(None, b"first accepted write").unwrap();
 
-    assert_eq!(store(&root).load().unwrap(), saved);
     assert_eq!(
-        saved.payload.as_deref(),
-        Some(b"first accepted write".as_slice())
+        store(&root).load().unwrap(),
+        Snapshot::Initialized(saved.clone())
     );
+    assert_eq!(saved.payload.as_slice(), b"first accepted write".as_slice());
     assert_eq!(fs::read(&snapshot).unwrap(), evidence);
     assert_eq!(fs::read_dir(empty).unwrap().count(), 0);
 }
@@ -191,10 +190,10 @@ fn first_save_requires_explicit_recovery_once_the_generation_is_published() {
     assert_eq!(reference.is_selected, None);
     let candidate = writer.read_snapshot_candidate(&reference.id).unwrap();
     assert_eq!(candidate.snapshot, saved);
-    let payload = candidate.snapshot.payload.unwrap();
+    let payload = candidate.snapshot.payload;
     let token = writer.prepare_restore(&payload).unwrap();
     let restored = writer.restore_snapshot(&payload, &token).unwrap();
-    assert_eq!(restored.payload, Some(payload));
+    assert_eq!(restored.payload, payload);
     assert_eq!(fs::read(&snapshot).unwrap(), evidence);
 }
 
@@ -603,16 +602,19 @@ fn preparing_is_observation_and_restoration_retains_the_original_generation() {
     let primary = selected(&root);
     let original = fs::read(&primary).unwrap();
     let token = writer.prepare_restore(b"reviewed").unwrap();
-    assert_eq!(writer.load().unwrap(), before);
+    assert_eq!(
+        writer.load().unwrap(),
+        Snapshot::Initialized(before.clone())
+    );
     assert_eq!(fs::read(&primary).unwrap(), original);
     let restored = writer.restore_snapshot(b"reviewed", &token).unwrap();
-    assert_eq!(restored.payload.as_deref(), Some(b"reviewed".as_slice()));
+    assert_eq!(restored.payload.as_slice(), b"reviewed".as_slice());
     assert_ne!(restored.generation, before.generation);
     assert_ne!(selected(&root), primary);
     assert_eq!(fs::read(&primary).unwrap(), original);
     assert_eq!(
         writer
-            .save(before.generation.as_deref(), b"stale edit")
+            .save(Some(before.generation.as_str()), b"stale edit")
             .unwrap_err()
             .code,
         ErrorCode::Conflict
@@ -651,14 +653,19 @@ fn changed_payload_leaves_selection_untouched_and_the_reviewed_bytes_restorable(
     assert_eq!(fs::read(&selector).unwrap(), selection);
     assert_eq!(fs::read(&primary).unwrap(), before);
     assert_eq!(fs::read_dir(root.join("GenerationsV2")).unwrap().count(), 1);
-    assert_eq!(writer.load().unwrap(), initial);
+    assert_eq!(
+        writer.load().unwrap(),
+        Snapshot::Initialized(initial.clone())
+    );
 
     let generation = writer
         .restore_snapshot_generation(&approved, &token)
         .unwrap();
-    let restored = writer.load().unwrap();
-    assert_eq!(restored.payload, Some(approved));
-    assert_eq!(restored.generation, Some(generation));
+    let Snapshot::Initialized(restored) = writer.load().unwrap() else {
+        panic!("expected initialized store");
+    };
+    assert_eq!(restored.payload, approved);
+    assert_eq!(restored.generation, generation);
     assert_ne!(restored.generation, initial.generation);
     assert_eq!(fs::read(&primary).unwrap(), before);
 }
@@ -672,7 +679,7 @@ fn an_intervening_write_requires_review_and_leaves_old_writer_generations_stale(
     let approved = b"reviewed import";
     let token = writer.prepare_restore(approved).unwrap();
     let external = store(&root)
-        .save(initial.generation.as_deref(), b"external")
+        .save(Some(initial.generation.as_str()), b"external")
         .unwrap();
     let selector = root.join("active-generation-v2");
     let selection = fs::read(&selector).unwrap();
@@ -685,30 +692,36 @@ fn an_intervening_write_requires_review_and_leaves_old_writer_generations_stale(
     );
     assert_eq!(fs::read(&selector).unwrap(), selection);
     assert_eq!(fs::read(&primary).unwrap(), before);
-    assert_eq!(writer.load().unwrap(), external);
+    assert_eq!(
+        writer.load().unwrap(),
+        Snapshot::Initialized(external.clone())
+    );
     let refreshed = writer.prepare_restore(approved).unwrap();
     assert_ne!(refreshed, token);
     assert_eq!(
         writer
-            .save(initial.generation.as_deref(), b"stale edit")
+            .save(Some(initial.generation.as_str()), b"stale edit")
             .unwrap_err()
             .code,
         ErrorCode::Conflict
     );
     let restored = writer.restore_snapshot(approved, &refreshed).unwrap();
-    assert_eq!(restored.payload.as_deref(), Some(approved.as_slice()));
+    assert_eq!(restored.payload.as_slice(), approved.as_slice());
     assert_ne!(restored.generation, initial.generation);
     assert_ne!(restored.generation, external.generation);
     assert_ne!(selected(&root), primary);
     assert_eq!(fs::read(&primary).unwrap(), before);
     assert_eq!(
         writer
-            .save(external.generation.as_deref(), b"another stale edit")
+            .save(Some(external.generation.as_str()), b"another stale edit")
             .unwrap_err()
             .code,
         ErrorCode::Conflict
     );
-    assert_eq!(store(&root).load().unwrap(), restored);
+    assert_eq!(
+        store(&root).load().unwrap(),
+        Snapshot::Initialized(restored.clone())
+    );
 }
 
 #[test]
@@ -732,10 +745,10 @@ fn raw_damage_after_review_is_not_accepted_by_the_old_token() {
     let reviewed = writer.prepare_restore(b"recovered").unwrap();
     writer.restore_snapshot(b"recovered", &reviewed).unwrap();
     assert_eq!(fs::read(primary).unwrap(), damaged);
-    assert_eq!(
-        writer.load().unwrap().payload.as_deref(),
-        Some(b"recovered".as_slice())
-    );
+    let Snapshot::Initialized(restored) = writer.load().unwrap() else {
+        panic!("expected initialized store");
+    };
+    assert_eq!(restored.payload, b"recovered");
 }
 
 #[cfg(feature = "legacy-sqlite")]
@@ -789,12 +802,15 @@ fn a_legacy_journal_change_invalidates_restore_without_mutating_the_family() {
     let refreshed = writer.prepare_restore(&approved).unwrap();
     assert_ne!(refreshed, token);
     let restored = writer.restore_snapshot(&approved, &refreshed).unwrap();
-    assert_eq!(restored.payload.as_deref(), Some(approved.as_slice()));
-    assert!(restored.generation.is_some());
+    assert_eq!(restored.payload.as_slice(), approved.as_slice());
+    assert!(!restored.generation.is_empty());
     assert!(selected(&root).is_file());
     assert_eq!(fs::read_to_string(&selector).unwrap(), selection);
     assert_eq!(legacy_family_bytes(&primary), changed_family);
-    assert_eq!(store(&root).load().unwrap(), restored);
+    assert_eq!(
+        store(&root).load().unwrap(),
+        Snapshot::Initialized(restored.clone())
+    );
 }
 
 #[test]
@@ -837,10 +853,13 @@ fn restore_payload_limit_is_checked_before_acquiring_the_root_lock() {
     assert_eq!(fs::read(&selector).unwrap(), original_selector);
     assert_eq!(fs::read(&primary).unwrap(), original_primary);
     assert!(!root.join("Recovery").exists());
-    assert_eq!(writer.load().unwrap(), initial);
+    assert_eq!(
+        writer.load().unwrap(),
+        Snapshot::Initialized(initial.clone())
+    );
 
     let restored = writer.restore_snapshot(approved, &token).unwrap();
-    assert_eq!(restored.payload.as_deref(), Some(approved.as_slice()));
+    assert_eq!(restored.payload.as_slice(), approved.as_slice());
     assert_eq!(fs::read(primary).unwrap(), original_primary);
 }
 
@@ -855,8 +874,9 @@ fn uninitialized_restore_creates_one_selected_generation_and_bounds_payloads() {
     );
     assert!(!root.join("GenerationsV2").exists());
     let token = writer.prepare_restore(&[]).unwrap();
-    assert!(writer.load().unwrap().generation.is_none());
-    writer.restore_snapshot(&[], &token).unwrap();
-    assert_eq!(writer.load().unwrap().payload, Some(vec![]));
+    assert_eq!(writer.load().unwrap(), Snapshot::Uninitialized);
+    let restored = writer.restore_snapshot(&[], &token).unwrap();
+    assert!(restored.payload.is_empty());
+    assert_eq!(writer.load().unwrap(), Snapshot::Initialized(restored));
     assert_eq!(fs::read_dir(root.join("GenerationsV2")).unwrap().count(), 1);
 }

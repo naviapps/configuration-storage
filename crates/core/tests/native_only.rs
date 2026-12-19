@@ -1,7 +1,7 @@
 #![cfg(not(feature = "legacy-sqlite"))]
 
 use configuration_storage::{
-    CheckpointAction, Configuration, ConfigurationStore, ErrorCode, Failure,
+    CheckpointAction, Configuration, ConfigurationStore, ErrorCode, Failure, Snapshot,
     SnapshotCandidateSource,
 };
 use std::{fs, path::Path};
@@ -66,7 +66,7 @@ fn selected_legacy_checkpoint_is_reported_and_never_superseded() {
     let root = directory.path();
     let store = ConfigurationStore::open(configuration(root)).unwrap();
     let saved = store.save(None, b"native bytes").unwrap();
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     let rotate_token = store.prepare_backup(generation).unwrap().token;
     let rebuild_token = store.prepare_backup_rebuild(generation).unwrap();
     let checkpoints = root.join("Backups");
@@ -76,7 +76,7 @@ fn selected_legacy_checkpoint_is_reported_and_never_superseded() {
     fs::write(&old_checkpoint, b"unchecked legacy bytes").unwrap();
     fs::write(&old_journal, b"unchecked legacy journal").unwrap();
 
-    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
     let candidates = store.list_snapshot_candidates(16, None, None).unwrap();
     let native = candidates
         .candidates
@@ -107,12 +107,15 @@ fn selected_legacy_checkpoint_is_reported_and_never_superseded() {
         },
     ));
     let updated = store.save(Some(generation), b"native edit").unwrap();
-    assert_eq!(store.load().unwrap(), updated);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(updated.clone())
+    );
     let current = store.read_snapshot_candidate(&native.id).unwrap();
     let review = store
         .prepare_snapshot_candidate_restore(
             &native.id,
-            current.snapshot.generation.as_deref().unwrap(),
+            current.snapshot.generation.as_str(),
             current.modified_at,
         )
         .unwrap();
@@ -140,7 +143,10 @@ fn uninitialized_native_root_cannot_seed_over_orphaned_legacy_files() {
         fs::create_dir(&retained).unwrap();
         let candidate = retained.join(format!("{LEGACY_ID}.sqlite"));
         fs::write(&candidate, b"retained legacy data").unwrap();
-        for result in [store.load(), store.save(None, b"seed")] {
+        for result in [
+            store.load().map(|_| ()),
+            store.save(None, b"seed").map(|_| ()),
+        ] {
             assert_eq!(result.unwrap_err().code, ErrorCode::InvalidStoredData);
         }
         assert_eq!(fs::read(&candidate).unwrap(), b"retained legacy data");

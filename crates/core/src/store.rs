@@ -1,8 +1,8 @@
 #[cfg(feature = "legacy-sqlite")]
 use crate::database::{self, SnapshotRead};
 use crate::{
-    BackupPreparation, BackupSnapshot, Configuration, ErrorCode, Failure, MAXIMUM_PAYLOAD_BYTES,
-    Snapshot, digest_hex,
+    BackupPreparation, BackupSnapshot, Configuration, ErrorCode, Failure, InitializedSnapshot,
+    MAXIMUM_PAYLOAD_BYTES, Snapshot, digest_hex,
     filesystem::{self, Layout},
     hash_length_prefixed, native_snapshot,
     snapshot::VerifiedSnapshot,
@@ -314,12 +314,11 @@ impl ConfigurationStore {
     pub fn load(&self) -> Result<Snapshot, Failure> {
         let (_lease, layout) = self.lock()?;
         let Some(path) = self.selected(layout)? else {
-            return Ok(Snapshot {
-                generation: None,
-                payload: None,
-            });
+            return Ok(Snapshot::Uninitialized);
         };
-        Ok(self.read_primary(&path, layout, None)?.into_snapshot())
+        Ok(Snapshot::Initialized(
+            self.read_primary(&path, layout, None)?.into_snapshot(),
+        ))
     }
     fn validate_payload_size(&self, payload: &[u8]) -> Result<(), Failure> {
         if payload.len() > self.configuration.maximum_payload_bytes {
@@ -331,9 +330,9 @@ impl ConfigurationStore {
         &self,
         expected_generation: Option<&str>,
         payload: &[u8],
-    ) -> Result<Snapshot, Failure> {
+    ) -> Result<InitializedSnapshot, Failure> {
         let generation = self.save_generation(expected_generation, payload)?;
-        Ok(Snapshot::initialized(generation, payload))
+        Ok(InitializedSnapshot::new(generation, payload))
     }
 
     /// Atomically save bytes and return the committed generation to the caller.
@@ -519,15 +518,11 @@ impl ConfigurationStore {
 
     fn backup_snapshot(
         &self,
-        snapshot: Snapshot,
+        snapshot: InitializedSnapshot,
         modified_at: f64,
         revision: &BackupRevision,
     ) -> BackupSnapshot {
-        let token = self.backup_token(
-            BackupPurpose::Restore,
-            snapshot.generation.as_deref().unwrap_or_default(),
-            revision,
-        );
+        let token = self.backup_token(BackupPurpose::Restore, &snapshot.generation, revision);
         BackupSnapshot {
             snapshot,
             token,
@@ -562,7 +557,7 @@ impl ConfigurationStore {
         let (_lease, _) = self.lock()?;
         let (snapshot, modified_at, revision) = self
             .read_backup_projected(None, |generation, payload, _, _| {
-                Snapshot::initialized(generation, payload.into_owned())
+                InitializedSnapshot::new(generation, payload.into_owned())
             })?;
         Ok(self.backup_snapshot(snapshot, modified_at, &revision))
     }
@@ -591,7 +586,7 @@ impl ConfigurationStore {
     pub fn refresh_checkpoint<E: From<Failure>>(
         &self,
         expected_generation: &str,
-        validate_existing: impl FnOnce(&Snapshot) -> Result<CheckpointAction, E>,
+        validate_existing: impl FnOnce(&InitializedSnapshot) -> Result<CheckpointAction, E>,
     ) -> Result<BackupSnapshot, E> {
         let (capture, revision) =
             self.capture_checkpoint(expected_generation, CheckpointAdmission::NativeOnly)?;
@@ -626,7 +621,13 @@ impl ConfigurationStore {
         &self,
         expected_generation: &str,
         admission: CheckpointAdmission,
-    ) -> Result<(Result<CapturedBackup<Snapshot>, Failure>, BackupRevision), Failure> {
+    ) -> Result<
+        (
+            Result<CapturedBackup<InitializedSnapshot>, Failure>,
+            BackupRevision,
+        ),
+        Failure,
+    > {
         let (_lease, layout) = self.lock()?;
         let revision = match admission {
             CheckpointAdmission::AllowLegacy => {
@@ -642,7 +643,7 @@ impl ConfigurationStore {
         #[cfg(test)]
         tests::phase(tests::Phase::PreparationAdmitted);
         let captured = self.capture_backup_locked(&revision, None, |generation, payload, _| {
-            Snapshot::initialized(generation, payload.into_owned())
+            InitializedSnapshot::new(generation, payload.into_owned())
         });
         if captured.is_ok() {
             self.require_backup_revision(&revision, None)?;
@@ -760,7 +761,7 @@ impl ConfigurationStore {
         &self,
         expected_generation: &str,
         revision: &BackupRevision,
-        reviewed: Option<(PathBuf, Snapshot)>,
+        reviewed: Option<(PathBuf, InitializedSnapshot)>,
     ) -> Result<BackupSnapshot, Failure> {
         CheckpointAdmission::NativeOnly.check(revision.primary_layout, revision.backup_layout)?;
         #[cfg(test)]
@@ -777,8 +778,8 @@ impl ConfigurationStore {
                 }
                 // A file with identical bytes may now have a different modification time.
                 let metadata = filesystem::open_regular(&path)?.metadata()?;
-                let matches = snapshot.generation.as_deref() == Some(current.generation.as_str())
-                    && snapshot.payload.as_deref() == Some(current.payload.as_slice());
+                let matches = snapshot.generation == current.generation
+                    && snapshot.payload == current.payload;
                 CapturedBackup {
                     path,
                     snapshot: Some((matches, filesystem::modification_time(&metadata)?)),
@@ -1054,9 +1055,13 @@ impl ConfigurationStore {
     }
     /// Restores exactly the reviewed bytes into a fresh generation while retaining originals.
     /// Re-review after either caller bytes or the raw selection changes.
-    pub fn restore_snapshot(&self, payload: &[u8], token: &str) -> Result<Snapshot, Failure> {
+    pub fn restore_snapshot(
+        &self,
+        payload: &[u8],
+        token: &str,
+    ) -> Result<InitializedSnapshot, Failure> {
         let generation = self.restore_snapshot_generation(payload, token)?;
-        Ok(Snapshot::initialized(generation, payload))
+        Ok(InitializedSnapshot::new(generation, payload))
     }
 
     /// Restores the reviewed bytes into a fresh generation and returns its ID.
@@ -1256,7 +1261,7 @@ impl ConfigurationStore {
     }
     /// Restores to a new retained file only while both the validated backup and raw
     /// active selection still match the supplied token. Changes return BackupChanged.
-    pub fn restore_backup(&self, validated_token: &str) -> Result<Snapshot, Failure> {
+    pub fn restore_backup(&self, validated_token: &str) -> Result<InitializedSnapshot, Failure> {
         let (_lease, _) = self.lock()?;
         let (payload, _, revision) =
             self.read_backup_projected(None, |generation, payload, revision, _| {
@@ -1280,9 +1285,9 @@ impl ConfigurationStore {
                 Ok(())
             },
         )?;
-        Ok(Snapshot {
-            generation: Some(generation),
-            payload: Some(payload),
+        Ok(InitializedSnapshot {
+            generation,
+            payload,
         })
     }
 }

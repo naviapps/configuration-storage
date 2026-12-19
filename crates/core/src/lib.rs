@@ -129,16 +129,23 @@ impl From<rusqlite::Error> for Failure {
     }
 }
 
-/// None is an uninitialized store. Some(empty bytes) is an initialized opaque payload.
+/// The verified state of a store. An empty payload is still initialized.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Snapshot {
-    pub generation: Option<String>,
-    pub payload: Option<Vec<u8>>,
+pub enum Snapshot {
+    Uninitialized,
+    Initialized(InitializedSnapshot),
+}
+
+/// Opaque bytes and their content-bound editing generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitializedSnapshot {
+    pub generation: String,
+    pub payload: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackupSnapshot {
-    pub snapshot: Snapshot,
+    pub snapshot: InitializedSnapshot,
     pub token: String,
     pub modified_at: f64,
 }
@@ -178,7 +185,7 @@ pub struct SnapshotCandidatePage {
 pub struct SnapshotCandidate {
     pub id: String,
     pub source: SnapshotCandidateSource,
-    pub snapshot: Snapshot,
+    pub snapshot: InitializedSnapshot,
     pub modified_at: f64,
     pub is_selected: Option<bool>,
 }

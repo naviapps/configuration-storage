@@ -279,10 +279,11 @@ payload, presents the restore decision and passes those same bytes and token to
 `restore_snapshot` after approval. An intervening change to the active selection
 invalidates the token.
 
-An initialized snapshot carries an opaque nonempty generation, including
-when the payload has zero bytes. An uninitialized snapshot has no generation or
-payload. Recovery identities are opaque and nonempty, and modification times
-are finite.
+A verified `InitializedSnapshot` carries an opaque nonempty generation, including
+when the payload has zero bytes. `load` returns `Snapshot::Initialized` with these
+bytes or `Snapshot::Uninitialized`. Verified candidates, checkpoints and restores
+always have an initialized snapshot. Recovery identities are opaque and nonempty,
+and modification times are finite.
 
 ## Portable recovery copies
 

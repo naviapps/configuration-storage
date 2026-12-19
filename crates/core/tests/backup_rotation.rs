@@ -1,3 +1,4 @@
+use configuration_storage::Snapshot;
 #[cfg(feature = "legacy-sqlite")]
 #[path = "fixtures/legacy.rs"]
 mod legacy;
@@ -100,10 +101,12 @@ fn legacy_checkpoint_keeps_the_verified_row_without_copying_unused_pages() {
     drop(connection);
     let source_bytes = fs::read(&primary).unwrap();
     let store = open(root);
-    let current = store.load().unwrap();
+    let Snapshot::Initialized(current) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
 
     store.migrate_legacy().unwrap();
-    let saved = checkpoint(&store, current.generation.as_deref().unwrap());
+    let saved = checkpoint(&store, current.generation.as_str());
     assert_eq!(saved.snapshot, current);
     assert_eq!(store.read_backup().unwrap(), saved);
     assert_eq!(fs::read(&primary).unwrap(), source_bytes);
@@ -118,7 +121,7 @@ fn selected_backup_observations_keep_exact_fractional_file_dates() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let snapshot = store.save(None, b"retained backup").unwrap();
-    let generation = snapshot.generation.as_deref().unwrap();
+    let generation = snapshot.generation.as_str();
     let published = checkpoint(&store, generation);
     let path = backup_path(fixture.path());
     let original = fs::read(&path).unwrap();
@@ -140,7 +143,10 @@ fn selected_backup_observations_keep_exact_fractional_file_dates() {
             Some(backup)
         );
         assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(store.load().unwrap(), snapshot);
+        assert_eq!(
+            store.load().unwrap(),
+            Snapshot::Initialized(snapshot.clone())
+        );
     }
 }
 
@@ -150,21 +156,21 @@ fn rotation_rejects_backup_replaced_after_host_review() {
     let root = fixture.path().join("store");
     let store = open(&root);
     let first = store.save(None, b"reviewed backup").unwrap();
-    checkpoint(&store, first.generation.as_deref().unwrap());
+    checkpoint(&store, first.generation.as_str());
     let current = store
-        .save(first.generation.as_deref(), b"current primary")
+        .save(Some(first.generation.as_str()), b"current primary")
         .unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let generation = current.generation.as_str();
     let reviewed = store.prepare_backup(generation).unwrap();
     assert_eq!(
-        reviewed.backup.unwrap().snapshot.payload.as_deref(),
-        Some(b"reviewed backup".as_slice())
+        reviewed.backup.unwrap().snapshot.payload.as_slice(),
+        b"reviewed backup".as_slice()
     );
 
     let rival_root = fixture.path().join("rival");
     let rival = open(&rival_root);
     let unreviewed = rival.save(None, b"unreviewed opaque backup").unwrap();
-    checkpoint(&rival, unreviewed.generation.as_deref().unwrap());
+    checkpoint(&rival, unreviewed.generation.as_str());
     let replacement = fs::read(backup_path(&rival_root)).unwrap();
     fs::write(backup_path(&root), &replacement).unwrap();
     let error = store
@@ -172,7 +178,10 @@ fn rotation_rejects_backup_replaced_after_host_review() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::BackupChanged);
     assert_eq!(fs::read(backup_path(&root)).unwrap(), replacement);
-    assert_eq!(store.load().unwrap(), current);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(current.clone())
+    );
 }
 
 #[test]
@@ -185,23 +194,24 @@ fn preparation_exposes_opaque_future_and_malformed_product_payloads_without_rota
         let fixture = tempfile::tempdir().unwrap();
         let store = open(fixture.path());
         let first = store.save(None, payload).unwrap();
-        checkpoint(&store, first.generation.as_deref().unwrap());
+        checkpoint(&store, first.generation.as_str());
         let current = store
-            .save(first.generation.as_deref(), b"valid current product")
+            .save(Some(first.generation.as_str()), b"valid current product")
             .unwrap();
         let path = backup_path(fixture.path());
         let raw = fs::read(&path).unwrap();
-        let preparation = store
-            .prepare_backup(current.generation.as_deref().unwrap())
-            .unwrap();
+        let preparation = store.prepare_backup(current.generation.as_str()).unwrap();
         let backup = preparation.backup.unwrap();
         assert_eq!(backup.snapshot, first);
-        assert_eq!(backup.snapshot.payload.as_deref(), Some(payload));
+        assert_eq!(backup.snapshot.payload.as_slice(), payload);
         assert_eq!(backup, store.read_backup().unwrap());
         // A host that rejects these bytes simply withholds create_backup: preparation
         // neither rotates nor routes opaque product data through raw-damage rebuild.
         assert_eq!(fs::read(path).unwrap(), raw);
-        assert_eq!(store.load().unwrap(), current);
+        assert_eq!(
+            store.load().unwrap(),
+            Snapshot::Initialized(current.clone())
+        );
         assert!(!fixture.path().join("Recovery").exists());
     }
 }
@@ -213,7 +223,7 @@ fn checkpoint_refresh_preserves_rejected_bytes_and_binds_reconstruction_to_revie
     let store = open(root);
     let original = store.save(None, b"opaque checkpoint").unwrap();
     let initial = store
-        .refresh_checkpoint::<Failure>(original.generation.as_deref().unwrap(), |_| {
+        .refresh_checkpoint::<Failure>(original.generation.as_str(), |_| {
             panic!("No selected checkpoint needs validation")
         })
         .unwrap();
@@ -221,9 +231,9 @@ fn checkpoint_refresh_preserves_rejected_bytes_and_binds_reconstruction_to_revie
     let retained = backup_path(root);
     let retained_bytes = fs::read(&retained).unwrap();
     let current = store
-        .save(original.generation.as_deref(), b"current primary")
+        .save(Some(original.generation.as_str()), b"current primary")
         .unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let generation = current.generation.as_str();
     let baseline = store.read_backup().unwrap();
     assert_eq!(baseline.snapshot, initial.snapshot);
 
@@ -255,7 +265,10 @@ fn checkpoint_refresh_preserves_rejected_bytes_and_binds_reconstruction_to_revie
     assert_eq!(rebuilt.snapshot, current);
     assert_ne!(backup_path(root), retained);
     assert_eq!(fs::read(&retained).unwrap(), retained_bytes);
-    assert_eq!(store.load().unwrap(), current);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(current.clone())
+    );
 }
 
 #[test]
@@ -263,10 +276,10 @@ fn checkpoint_refresh_rejects_rotation_when_the_callback_changes_the_backup() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let original = store.save(None, b"old checkpoint").unwrap();
-    let generation = original.generation.as_deref().unwrap();
+    let generation = original.generation.as_str();
     checkpoint(&store, generation);
     let current = store.save(Some(generation), b"current primary").unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let generation = current.generation.as_str();
 
     let result = store.refresh_checkpoint::<Failure>(generation, |snapshot| {
         assert_eq!(snapshot, &original);
@@ -276,7 +289,10 @@ fn checkpoint_refresh_rejects_rotation_when_the_callback_changes_the_backup() {
 
     assert_eq!(result.unwrap_err().code, ErrorCode::BackupChanged);
     assert_eq!(store.read_backup().unwrap().snapshot, current);
-    assert_eq!(store.load().unwrap(), current);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(current.clone())
+    );
 }
 
 #[cfg(feature = "legacy-sqlite")]
@@ -286,7 +302,7 @@ fn legacy_checkpoint_invalidates_reviewed_absence_and_is_superseded_by_native_ch
     let root = fixture.path();
     let store = open(root);
     let current = store.save(None, b"current").unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let generation = current.generation.as_str();
     let preparation = store.prepare_backup(generation).unwrap();
     assert!(preparation.backup.is_none());
     assert!(!root.join(BACKUPS).exists());
@@ -308,8 +324,8 @@ fn legacy_checkpoint_invalidates_reviewed_absence_and_is_superseded_by_native_ch
 
     let review = store.prepare_backup(generation).unwrap();
     assert_eq!(
-        review.backup.unwrap().snapshot.payload.as_deref(),
-        Some(b"new unreviewed backup".as_slice())
+        review.backup.unwrap().snapshot.payload.as_slice(),
+        b"new unreviewed backup".as_slice()
     );
     assert_eq!(
         store
@@ -348,7 +364,7 @@ fn backup_created_by_another_handle_invalidates_prepared_absence() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let saved = store.save(None, &[0, 255, 128]).unwrap();
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     let absent = store.prepare_backup(generation).unwrap();
     assert!(absent.backup.is_none());
 
@@ -363,7 +379,7 @@ fn backup_created_by_another_handle_invalidates_prepared_absence() {
         ErrorCode::BackupChanged
     );
     assert_eq!(store.read_backup().unwrap(), created);
-    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
 }
 
 #[test]
@@ -371,7 +387,7 @@ fn same_snapshot_rebuild_invalidates_older_rotation_and_restore_tokens() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let saved = store.save(None, &[42, 0, 254]).unwrap();
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     let original = checkpoint(&store, generation);
     let reviewed = store.prepare_backup(generation).unwrap();
     assert_eq!(reviewed.backup.as_ref(), Some(&original));
@@ -392,7 +408,7 @@ fn same_snapshot_rebuild_invalidates_older_rotation_and_restore_tokens() {
         ErrorCode::BackupChanged
     );
     assert_eq!(store.read_backup().unwrap(), replacement);
-    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
 
     let fresh = store.prepare_backup(generation).unwrap();
     assert_eq!(fresh.backup.as_ref(), Some(&replacement));
@@ -408,9 +424,11 @@ fn native_backup_removal_selector_or_sidecar_change_rejects_rotation() {
         let fixture = tempfile::tempdir().unwrap();
         let store = open(fixture.path());
         let first = store.save(None, b"old").unwrap();
-        checkpoint(&store, first.generation.as_deref().unwrap());
-        let current = store.save(first.generation.as_deref(), b"current").unwrap();
-        let generation = current.generation.as_deref().unwrap();
+        checkpoint(&store, first.generation.as_str());
+        let current = store
+            .save(Some(first.generation.as_str()), b"current")
+            .unwrap();
+        let generation = current.generation.as_str();
         let preparation = store.prepare_backup(generation).unwrap();
         let path = backup_path(fixture.path());
         match change {
@@ -432,7 +450,10 @@ fn native_backup_removal_selector_or_sidecar_change_rejects_rotation() {
             ErrorCode::BackupChanged,
             "{change}"
         );
-        assert_eq!(store.load().unwrap(), current);
+        assert_eq!(
+            store.load().unwrap(),
+            Snapshot::Initialized(current.clone())
+        );
         // Revision checking must precede opening or recovering the changed backup.
         assert!(!fixture.path().join("Recovery").exists());
     }
@@ -443,11 +464,11 @@ fn primary_changes_after_review_reject_rotation_without_touching_backup() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let first = store.save(None, b"old").unwrap();
-    checkpoint(&store, first.generation.as_deref().unwrap());
+    checkpoint(&store, first.generation.as_str());
     let current = store
-        .save(first.generation.as_deref(), b"reviewed primary")
+        .save(Some(first.generation.as_str()), b"reviewed primary")
         .unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let generation = current.generation.as_str();
     let preparation = store.prepare_backup(generation).unwrap();
     let path = backup_path(fixture.path());
     let raw = fs::read(&path).unwrap();
@@ -473,8 +494,10 @@ fn legacy_payload_change_with_the_same_nonce_invalidates_checkpoint_review_and_g
     legacy_database(&backup, b"legacy checkpoint");
     let raw = fs::read(&backup).unwrap();
     let store = open(root);
-    let original = store.load().unwrap();
-    let generation = original.generation.as_deref().unwrap();
+    let Snapshot::Initialized(original) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
+    let generation = original.generation.as_str();
     let preparation = store.prepare_backup(generation).unwrap();
     assert!(preparation.backup.is_some());
     replace_legacy_payload(&Connection::open(primary).unwrap(), b"new valid digest");
@@ -489,12 +512,11 @@ fn legacy_payload_change_with_the_same_nonce_invalidates_checkpoint_review_and_g
         store.prepare_backup(generation).unwrap_err().code,
         ErrorCode::Conflict
     );
-    let updated = store.load().unwrap();
+    let Snapshot::Initialized(updated) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
     assert_ne!(updated.generation, original.generation);
-    assert_eq!(
-        updated.payload.as_deref(),
-        Some(b"new valid digest".as_slice())
-    );
+    assert_eq!(updated.payload.as_slice(), b"new valid digest".as_slice());
     assert_eq!(fs::read(backup).unwrap(), raw);
     assert!(!root.join(BACKUPS).exists());
 }
@@ -504,7 +526,7 @@ fn rotation_tokens_are_required_and_distinct_from_restore_and_rebuild_tokens() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let current = store.save(None, b"current").unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let generation = current.generation.as_str();
     let backup = checkpoint(&store, generation);
     let preparation = store.prepare_backup(generation).unwrap();
     assert_eq!(preparation.backup.as_ref(), Some(&backup));
@@ -544,14 +566,14 @@ fn backup_restore_tokens_bind_the_reviewed_primary_selection() {
     let root = fixture.path();
     let store = open(root);
     let original = store.save(None, b"reviewed original backup").unwrap();
-    let previous = checkpoint(&store, original.generation.as_deref().unwrap());
+    let previous = checkpoint(&store, original.generation.as_str());
     let path = backup_path(root);
     let checkpoint_bytes = fs::read(&path).unwrap();
     let other = open(root);
     let current = other
-        .save(original.generation.as_deref(), b"current primary")
+        .save(Some(original.generation.as_str()), b"current primary")
         .unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let generation = current.generation.as_str();
     let primary = primary_path(root);
     let raw = fs::read(&primary).unwrap();
 
@@ -561,7 +583,10 @@ fn backup_restore_tokens_bind_the_reviewed_primary_selection() {
     );
     assert_eq!(primary_path(root), primary);
     assert_eq!(fs::read(&path).unwrap(), checkpoint_bytes);
-    assert_eq!(store.load().unwrap(), current);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(current.clone())
+    );
 
     let observed = store.read_backup().unwrap();
     assert_ne!(observed.token, previous.token);
@@ -585,7 +610,10 @@ fn backup_restore_tokens_bind_the_reviewed_primary_selection() {
     assert_eq!(restored.payload, original.payload);
     assert_ne!(restored.generation, original.generation);
     assert_ne!(restored.generation, current.generation);
-    assert_eq!(store.load().unwrap(), restored);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(restored.clone())
+    );
     assert_ne!(primary_path(root), primary);
     assert_eq!(fs::read(&primary).unwrap(), raw);
     assert_eq!(fs::read(&path).unwrap(), checkpoint_bytes);
@@ -603,11 +631,11 @@ fn replaced_backup_type_is_refused_without_overwriting_retained_bytes() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let original = store.save(None, b"original backup").unwrap();
-    checkpoint(&store, original.generation.as_deref().unwrap());
+    checkpoint(&store, original.generation.as_str());
     let current = store
-        .save(original.generation.as_deref(), b"current primary")
+        .save(Some(original.generation.as_str()), b"current primary")
         .unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let generation = current.generation.as_str();
     let preparation = store.prepare_backup(generation).unwrap();
     let path = backup_path(fixture.path());
     let raw = fs::read(&path).unwrap();
@@ -623,7 +651,10 @@ fn replaced_backup_type_is_refused_without_overwriting_retained_bytes() {
     );
     assert!(path.is_dir());
     assert_eq!(fs::read(retained).unwrap(), raw);
-    assert_eq!(store.load().unwrap(), current);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(current.clone())
+    );
 }
 
 #[cfg(unix)]
@@ -633,11 +664,11 @@ fn byte_identical_link_target_cannot_bypass_backup_revision_checks() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let original = store.save(None, b"original backup").unwrap();
-    checkpoint(&store, original.generation.as_deref().unwrap());
+    checkpoint(&store, original.generation.as_str());
     let current = store
-        .save(original.generation.as_deref(), b"current primary")
+        .save(Some(original.generation.as_str()), b"current primary")
         .unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let generation = current.generation.as_str();
     let preparation = store.prepare_backup(generation).unwrap();
     let path = backup_path(fixture.path());
     let target = fixture.path().join("unmanaged.snapshot");
@@ -653,7 +684,10 @@ fn byte_identical_link_target_cannot_bypass_backup_revision_checks() {
     );
     assert!(path.is_symlink());
     assert_eq!(fs::read(target).unwrap(), raw);
-    assert_eq!(store.load().unwrap(), current);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(current.clone())
+    );
 }
 
 #[cfg(feature = "legacy-sqlite")]
@@ -666,8 +700,10 @@ fn legacy_no_op_requires_unchanged_raw_backup_even_when_payload_and_generation_m
     fs::create_dir(path.parent().unwrap()).unwrap();
     fs::copy(primary, &path).unwrap();
     let store = open(root);
-    let current = store.load().unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let Snapshot::Initialized(current) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
+    let generation = current.generation.as_str();
     let preparation = store.prepare_backup(generation).unwrap();
     assert_eq!(preparation.backup.unwrap().snapshot, current);
     Connection::open(&path)
@@ -690,9 +726,11 @@ fn exact_byte_replacement_is_same_opaque_revision() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let first = store.save(None, b"reviewed").unwrap();
-    checkpoint(&store, first.generation.as_deref().unwrap());
-    let current = store.save(first.generation.as_deref(), b"current").unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    checkpoint(&store, first.generation.as_str());
+    let current = store
+        .save(Some(first.generation.as_str()), b"current")
+        .unwrap();
+    let generation = current.generation.as_str();
     let preparation = store.prepare_backup(generation).unwrap();
     let path = backup_path(fixture.path());
     let raw = fs::read(&path).unwrap();
@@ -712,9 +750,11 @@ fn successful_rotation_retires_old_review_but_retains_restore_separation() {
     let fixture = tempfile::tempdir().unwrap();
     let store = open(fixture.path());
     let first = store.save(None, b"old").unwrap();
-    checkpoint(&store, first.generation.as_deref().unwrap());
-    let current = store.save(first.generation.as_deref(), b"current").unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    checkpoint(&store, first.generation.as_str());
+    let current = store
+        .save(Some(first.generation.as_str()), b"current")
+        .unwrap();
+    let generation = current.generation.as_str();
     let preparation = store.prepare_backup(generation).unwrap();
     let previous = preparation.backup.unwrap();
     let rotated = store.create_backup(generation, &preparation.token).unwrap();
@@ -732,7 +772,10 @@ fn successful_rotation_retires_old_review_but_retains_restore_separation() {
     );
     assert_ne!(rotated.token, preparation.token);
     assert_eq!(store.read_backup().unwrap(), rotated);
-    assert_eq!(store.load().unwrap(), current);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(current.clone())
+    );
 }
 
 #[test]

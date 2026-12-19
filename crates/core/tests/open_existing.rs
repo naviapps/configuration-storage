@@ -210,16 +210,13 @@ fn existing_admission_distinguishes_owned_empty_from_initialized_and_requires_th
 
     let existing = ConfigurationStore::open_existing(config(&directory)).unwrap();
     assert_eq!(entries(&directory), before);
-    assert_eq!(
-        existing.load().unwrap(),
-        Snapshot {
-            generation: None,
-            payload: None,
-        }
-    );
+    assert_eq!(existing.load().unwrap(), Snapshot::Uninitialized);
     let saved = existing.save(None, b"owned contents").unwrap();
     let reopened = ConfigurationStore::open_existing(config(&directory)).unwrap();
-    assert_eq!(reopened.load().unwrap(), saved);
+    assert_eq!(
+        reopened.load().unwrap(),
+        Snapshot::Initialized(saved.clone())
+    );
     assert_eq!(fs::read(&lock_path).unwrap(), b"lock sentinel");
 
     fs::remove_file(&lock_path).unwrap();
@@ -228,7 +225,7 @@ fn existing_admission_distinguishes_owned_empty_from_initialized_and_requires_th
         ErrorCode::InvalidStoredData
     );
     assert_eq!(
-        failure(initialized.save(saved.generation.as_deref(), b"replacement")).code,
+        failure(initialized.save(Some(saved.generation.as_str()), b"replacement")).code,
         ErrorCode::InvalidStoredData
     );
     assert_eq!(failure(reopened.load()).code, ErrorCode::InvalidStoredData);
@@ -279,9 +276,11 @@ fn foreign_admission_preserves_the_selected_store_and_opaque_bytes() {
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
     let reopened = ConfigurationStore::open_existing(config(&directory)).unwrap();
-    let loaded = reopened.load().unwrap();
+    let Snapshot::Initialized(loaded) = reopened.load().unwrap() else {
+        panic!("expected initialized store");
+    };
     assert_eq!(loaded, saved);
-    assert_eq!(loaded.payload.as_deref(), Some(payload.as_slice()));
+    assert_eq!(loaded.payload.as_slice(), payload.as_slice());
 }
 
 #[test]
@@ -335,10 +334,13 @@ fn legacy_admission_defers_sqlite_reads_and_preserves_the_corrupt_original() {
         .close()
         .unwrap();
     fs::copy(&database, directory.join("Backups/snapshot.sqlite")).unwrap();
-    let saved = ConfigurationStore::open_existing(config(&directory))
+    let Snapshot::Initialized(saved) = ConfigurationStore::open_existing(config(&directory))
         .unwrap()
         .load()
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected initialized store");
+    };
 
     let connection = rusqlite::Connection::open(&database).unwrap();
     connection
@@ -382,7 +384,10 @@ fn existing_admission_resolves_parent_aliases_but_rejects_links_at_managed_leave
     let alias = parent.path().join("parent-alias");
     symlink(parent.path(), &alias).unwrap();
     let through_parent = ConfigurationStore::open_existing(config(&alias.join("store"))).unwrap();
-    assert_eq!(through_parent.load().unwrap(), saved);
+    assert_eq!(
+        through_parent.load().unwrap(),
+        Snapshot::Initialized(saved.clone())
+    );
 
     let root_alias = parent.path().join("root-alias");
     symlink(&directory, &root_alias).unwrap();
@@ -434,7 +439,10 @@ fn existing_admission_resolves_parent_junctions_but_rejects_junction_roots() {
         through_parent.configuration().directory,
         fs::canonicalize(&directory).unwrap()
     );
-    assert_eq!(through_parent.load().unwrap(), saved);
+    assert_eq!(
+        through_parent.load().unwrap(),
+        Snapshot::Initialized(saved.clone())
+    );
 
     junction(parent.path(), "root-alias", "real\\store");
     let root_alias = parent.path().join("root-alias");
@@ -484,7 +492,7 @@ fn junctioned_generations_are_rejected_without_changing_the_target() {
 
     assert_eq!(failure(store.load()).code, ErrorCode::InvalidStoredData);
     assert_eq!(
-        failure(store.save(saved.generation.as_deref(), b"must not write")).code,
+        failure(store.save(Some(saved.generation.as_str()), b"must not write")).code,
         ErrorCode::InvalidStoredData
     );
     assert_eq!(entries(&directory), original_entries);
@@ -500,5 +508,5 @@ fn junctioned_generations_are_rejected_without_changing_the_target() {
 
     fs::remove_dir(&generations).unwrap();
     fs::rename(retained, generations).unwrap();
-    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
 }

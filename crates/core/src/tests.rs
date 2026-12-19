@@ -19,7 +19,7 @@ fn setup() -> (tempfile::TempDir, ConfigurationStore) {
 }
 
 #[cfg(feature = "legacy-sqlite")]
-fn setup_legacy(payload: &[u8]) -> (tempfile::TempDir, ConfigurationStore, Snapshot) {
+fn setup_legacy(payload: &[u8]) -> (tempfile::TempDir, ConfigurationStore, InitializedSnapshot) {
     let directory = tempfile::tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
     let root = directory.path();
     let configuration = configuration(root);
@@ -41,7 +41,11 @@ fn setup_legacy(payload: &[u8]) -> (tempfile::TempDir, ConfigurationStore, Snaps
     fs::write(root.join(Layout::Legacy.active_generation()), id).unwrap();
     drop(lease);
     let store = ConfigurationStore::open_existing(configuration).unwrap();
-    (directory, store, Snapshot::initialized(generation, payload))
+    (
+        directory,
+        store,
+        InitializedSnapshot::new(generation, payload),
+    )
 }
 
 #[cfg(feature = "legacy-sqlite")]
@@ -104,12 +108,12 @@ fn explicit_restoration_retains_original_primary_selectors_for_both_restore_path
         ] {
             let (directory, store) = setup();
             let initial = store.save(None, b"accepted original").unwrap();
-            checkpoint(&store, initial.generation.as_deref().unwrap()).unwrap();
+            checkpoint(&store, initial.generation.as_str()).unwrap();
             let primary = selected(directory.path());
             let original = fs::read(&primary).unwrap();
             fs::write(directory.path().join("active-generation-v2"), marker).unwrap();
             assert_eq!(
-                failure(store.save(initial.generation.as_deref(), b"stale save")).code,
+                failure(store.save(Some(initial.generation.as_str()), b"stale save")).code,
                 ErrorCode::InvalidStoredData
             );
             let restored = if from_backup {
@@ -122,7 +126,10 @@ fn explicit_restoration_retains_original_primary_selectors_for_both_restore_path
                     .unwrap()
             };
             assert_ne!(restored.generation, initial.generation);
-            assert_eq!(store.load().unwrap(), restored);
+            assert_eq!(
+                store.load().unwrap(),
+                Snapshot::Initialized(restored.clone())
+            );
             assert_eq!(fs::read(primary).unwrap(), original);
             let captures: Vec<_> = fs::read_dir(directory.path().join("Recovery"))
                 .unwrap()
@@ -154,7 +161,10 @@ fn selector_capture_failure_blocks_publication_and_can_retry_without_losing_data
         marker
     );
     assert_eq!(fs::read(&primary).unwrap(), original);
-    assert_eq!(store.load().unwrap(), initial);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(initial.clone())
+    );
     assert_eq!(
         fs::read_dir(directory.path().join("GenerationsV2"))
             .unwrap()
@@ -165,7 +175,10 @@ fn selector_capture_failure_blocks_publication_and_can_retry_without_losing_data
     let restored = store
         .restore_snapshot(b"reviewed replacement", &token)
         .unwrap();
-    assert_eq!(store.load().unwrap(), restored);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(restored.clone())
+    );
     assert_eq!(fs::read(primary).unwrap(), original);
 }
 fn failure<T>(result: Result<T, Failure>) -> Failure {
@@ -193,18 +206,20 @@ fn reused_nonce_does_not_allow_an_old_writer_to_overwrite_changed_bytes() {
     let original = store.save(None, b"original").unwrap();
     replace_payload_without_advancing_nonce(directory.path(), b"externally changed");
     assert_eq!(
-        failure(store.save(original.generation.as_deref(), b"lost external edit")).code,
+        failure(store.save(Some(original.generation.as_str()), b"lost external edit")).code,
         ErrorCode::Conflict
     );
-    let observed = store.load().unwrap();
+    let Snapshot::Initialized(observed) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
     assert_eq!(
-        observed.payload.as_deref(),
-        Some(b"externally changed".as_slice())
+        observed.payload.as_slice(),
+        b"externally changed".as_slice()
     );
     assert_ne!(observed.generation, original.generation);
     assert!(
         store
-            .save(observed.generation.as_deref(), b"accepted new edit")
+            .save(Some(observed.generation.as_str()), b"accepted new edit")
             .is_ok()
     );
 }
@@ -213,19 +228,21 @@ fn reused_nonce_does_not_allow_an_old_writer_to_overwrite_changed_bytes() {
 fn reused_nonce_does_not_back_up_bytes_the_host_has_not_validated() {
     let (directory, store) = setup();
     let original = store.save(None, b"validated original").unwrap();
-    let backup = checkpoint(&store, original.generation.as_deref().unwrap()).unwrap();
+    let backup = checkpoint(&store, original.generation.as_str()).unwrap();
     let path = checkpoint_path(directory.path());
     let original_bytes = fs::read(&path).unwrap();
     replace_payload_without_advancing_nonce(directory.path(), b"unvalidated changed bytes");
     assert_eq!(
-        failure(checkpoint(&store, original.generation.as_deref().unwrap())).code,
+        failure(checkpoint(&store, original.generation.as_str())).code,
         ErrorCode::Conflict
     );
     assert_eq!(fs::read(&path).unwrap(), original_bytes);
     assert_eq!(store.read_backup().unwrap().snapshot, backup.snapshot);
-    let observed = store.load().unwrap();
+    let Snapshot::Initialized(observed) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
     assert_eq!(
-        checkpoint(&store, observed.generation.as_deref().unwrap())
+        checkpoint(&store, observed.generation.as_str())
             .unwrap()
             .snapshot,
         observed
@@ -304,7 +321,7 @@ fn ownership_publication_preserves_complete_marker_after_directory_sync_failure(
     assert_eq!(fs::read(&marker).unwrap(), expected);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     let store = ConfigurationStore::open(configuration(root.path())).unwrap();
-    assert_eq!(store.load().unwrap().generation, None);
+    assert_eq!(store.load().unwrap(), Snapshot::Uninitialized);
 }
 #[cfg(windows)]
 #[test]
@@ -331,42 +348,42 @@ fn published_entries_do_not_retain_temporary_file_attributes() {
 #[test]
 fn roundtrip_opaque_bytes_and_empty_payload_are_distinct_from_uninitialized() {
     let (dir, store) = setup();
-    assert_eq!(
-        store.load().unwrap(),
-        Snapshot {
-            generation: None,
-            payload: None
-        }
-    );
+    assert_eq!(store.load().unwrap(), Snapshot::Uninitialized);
     let data = b"\x00\xff{\"not-a-schema\":9007199254740993}";
     let first = store.save(None, data).unwrap();
-    assert_eq!(store.load().unwrap(), first);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(first.clone()));
     let reopened = ConfigurationStore::open(configuration(dir.path())).unwrap();
-    assert_eq!(reopened.load().unwrap(), first);
+    assert_eq!(
+        reopened.load().unwrap(),
+        Snapshot::Initialized(first.clone())
+    );
     assert_eq!(
         store
-            .save(first.generation.as_deref(), data)
+            .save(Some(first.generation.as_str()), data)
             .unwrap()
             .generation,
         first.generation
     );
-    let empty = store.save(first.generation.as_deref(), b"").unwrap();
-    assert_eq!(empty.payload, Some(vec![]));
-    assert!(empty.generation.is_some());
-    assert_eq!(reopened.load().unwrap(), empty);
+    let empty = store.save(Some(first.generation.as_str()), b"").unwrap();
+    assert_eq!(empty.payload, vec![]);
+    assert!(!empty.generation.is_empty());
+    assert_eq!(
+        reopened.load().unwrap(),
+        Snapshot::Initialized(empty.clone())
+    );
 }
 #[test]
 fn stale_writes_do_not_become_authorized_by_observation() {
     let (dir, one) = setup();
     let two = ConfigurationStore::open(configuration(dir.path())).unwrap();
     let a = one.save(None, b"a").unwrap();
-    let b = two.save(a.generation.as_deref(), b"b").unwrap();
-    assert_eq!(one.load().unwrap(), b);
+    let b = two.save(Some(a.generation.as_str()), b"b").unwrap();
+    assert_eq!(one.load().unwrap(), Snapshot::Initialized(b.clone()));
     assert_eq!(
-        failure(one.save(a.generation.as_deref(), b"lost")).code,
+        failure(one.save(Some(a.generation.as_str()), b"lost")).code,
         ErrorCode::Conflict
     );
-    assert_eq!(one.load().unwrap(), b);
+    assert_eq!(one.load().unwrap(), Snapshot::Initialized(b.clone()));
 }
 
 #[cfg(unix)]
@@ -390,10 +407,13 @@ fn failed_initial_publication_can_retry_without_repairing_the_store() {
         } else {
             store
         };
-        assert_eq!(retrying.load().unwrap().generation, None);
+        assert_eq!(retrying.load().unwrap(), Snapshot::Uninitialized);
         let accepted = retrying.save(None, b"retry").unwrap();
-        assert_eq!(retrying.load().unwrap(), accepted);
-        assert_eq!(accepted.payload.as_deref(), Some(b"retry".as_slice()));
+        assert_eq!(
+            retrying.load().unwrap(),
+            Snapshot::Initialized(accepted.clone())
+        );
+        assert_eq!(accepted.payload.as_slice(), b"retry".as_slice());
     }
 }
 
@@ -412,13 +432,18 @@ fn failed_initial_acknowledgment_preserves_the_published_generation() {
 
     assert_eq!(failure(result).code, ErrorCode::IoFailure);
     assert!(selected(dir.path()).is_file());
-    let published = store.load().unwrap();
+    let Snapshot::Initialized(published) = store.load().unwrap() else {
+        panic!("expected initialized store");
+    };
     assert_eq!(
-        published.payload.as_deref(),
-        Some(b"published before sync failure".as_slice())
+        published.payload.as_slice(),
+        b"published before sync failure".as_slice()
     );
     let reopened = ConfigurationStore::open(configuration(dir.path())).unwrap();
-    assert_eq!(reopened.load().unwrap(), published);
+    assert_eq!(
+        reopened.load().unwrap(),
+        Snapshot::Initialized(published.clone())
+    );
     assert_eq!(
         failure(store.save(None, b"must not replace")).code,
         ErrorCode::Conflict
@@ -427,16 +452,19 @@ fn failed_initial_acknowledgment_preserves_the_published_generation() {
         failure(reopened.save(None, b"must not replace")).code,
         ErrorCode::Conflict
     );
-    assert_eq!(reopened.load().unwrap(), published);
+    assert_eq!(
+        reopened.load().unwrap(),
+        Snapshot::Initialized(published.clone())
+    );
 }
 #[test]
 fn corrupt_backup_failures_capture_the_backup_not_the_healthy_primary() {
     let (dir, store) = setup();
     let saved = store.save(None, b"healthy primary").unwrap();
-    checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+    checkpoint(&store, saved.generation.as_str()).unwrap();
     let path = checkpoint_path(dir.path());
     fs::write(&path, b"owned corrupt checkpoint").unwrap();
-    let error = failure(checkpoint(&store, saved.generation.as_deref().unwrap()));
+    let error = failure(checkpoint(&store, saved.generation.as_str()));
     assert_eq!(error.code, ErrorCode::InvalidStoredData);
     let captured = error.recovery_directory.unwrap();
     assert_eq!(
@@ -444,14 +472,14 @@ fn corrupt_backup_failures_capture_the_backup_not_the_healthy_primary() {
         b"owned corrupt checkpoint"
     );
     assert_eq!(fs::read_dir(captured).unwrap().count(), 1);
-    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
 }
 
 #[test]
 fn repeated_raw_capture_reuses_verified_bytes_and_changed_families_stay_distinct() {
     let (dir, store) = setup();
     let saved = store.save(None, b"checkpoint").unwrap();
-    checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+    checkpoint(&store, saved.generation.as_str()).unwrap();
     let path = checkpoint_path(dir.path());
     let journal = filesystem::family_member(&path, "-journal");
     fs::write(&journal, b"raw rollback journal").unwrap();
@@ -477,7 +505,7 @@ fn repeated_raw_capture_reuses_verified_bytes_and_changed_families_stay_distinct
         fs::read(second.join(journal.file_name().unwrap())).unwrap(),
         b"different rollback bytes"
     );
-    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
 }
 
 #[cfg(unix)]
@@ -486,7 +514,7 @@ fn verified_raw_capture_can_be_reused_when_recovery_directory_is_read_only() {
     use std::os::unix::fs::PermissionsExt;
     let (dir, store) = setup();
     let saved = store.save(None, b"checkpoint").unwrap();
-    checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+    checkpoint(&store, saved.generation.as_str()).unwrap();
     let path = checkpoint_path(dir.path());
     fs::write(
         filesystem::family_member(&path, "-journal"),
@@ -509,7 +537,7 @@ fn verified_raw_capture_can_be_reused_when_recovery_directory_is_read_only() {
 fn modified_retained_capture_is_never_trusted_or_overwritten() {
     let (dir, store) = setup();
     let saved = store.save(None, b"checkpoint").unwrap();
-    checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+    checkpoint(&store, saved.generation.as_str()).unwrap();
     let path = checkpoint_path(dir.path());
     let journal = filesystem::family_member(&path, "-journal");
     fs::write(&journal, b"source journal").unwrap();
@@ -532,15 +560,15 @@ fn reconstruction_retains_corrupt_backup_family_and_selects_verified_current_byt
     for suffix in ["", "-journal", "-wal", "-shm"] {
         let (dir, store) = setup();
         let saved = store.save(None, b"old").unwrap();
-        checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+        checkpoint(&store, saved.generation.as_str()).unwrap();
         let original = checkpoint_path(dir.path());
         let member = filesystem::family_member(&original, suffix);
         fs::write(&member, b"raw retained backup bytes").unwrap();
         let old_main = fs::read(&original).unwrap();
         let current = store
-            .save(saved.generation.as_deref(), b"validated latest")
+            .save(Some(saved.generation.as_str()), b"validated latest")
             .unwrap();
-        let generation = current.generation.as_deref().unwrap();
+        let generation = current.generation.as_str();
         let token = store.prepare_backup_rebuild(generation).unwrap();
         let rebuilt = store.rebuild_backup(generation, &token).unwrap();
         assert_eq!(rebuilt.snapshot, current);
@@ -548,7 +576,10 @@ fn reconstruction_retains_corrupt_backup_family_and_selects_verified_current_byt
         assert_eq!(fs::read(&member).unwrap(), b"raw retained backup bytes");
         assert_eq!(fs::read(original).unwrap(), old_main);
         assert_eq!(store.read_backup().unwrap(), rebuilt);
-        assert_eq!(store.load().unwrap(), current);
+        assert_eq!(
+            store.load().unwrap(),
+            Snapshot::Initialized(current.clone())
+        );
         assert_eq!(
             failure(store.rebuild_backup(generation, &token)).code,
             ErrorCode::BackupChanged
@@ -560,12 +591,12 @@ fn reconstruction_retains_corrupt_backup_family_and_selects_verified_current_byt
 fn reconstruction_keeps_a_complete_damaged_checkpoint_through_review() {
     let (dir, store) = setup();
     let first = store.save(None, &[0, 255, 1]).unwrap();
-    checkpoint(&store, first.generation.as_deref().unwrap()).unwrap();
+    checkpoint(&store, first.generation.as_str()).unwrap();
     let original = checkpoint_path(dir.path());
     let current = store
-        .save(first.generation.as_deref(), &[128, 0, 254])
+        .save(Some(first.generation.as_str()), &[128, 0, 254])
         .unwrap();
-    let generation = current.generation.as_deref().unwrap();
+    let generation = current.generation.as_str();
     let primary = selected(dir.path());
     let primary_bytes = fs::read(&primary).unwrap();
     let mut family = ["", "-journal", "-wal", "-shm"].map(|suffix| {
@@ -617,7 +648,10 @@ fn reconstruction_keeps_a_complete_damaged_checkpoint_through_review() {
     }
     assert_eq!(selected(dir.path()), primary);
     assert_eq!(fs::read(primary).unwrap(), primary_bytes);
-    assert_eq!(store.load().unwrap(), current);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(current.clone())
+    );
     assert_eq!(
         failure(store.rebuild_backup(generation, &token)).code,
         ErrorCode::BackupChanged
@@ -629,7 +663,7 @@ fn reconstruction_rejects_changed_primary_backup_or_selector_without_publication
     for change in ["primary", "backup", "selector"] {
         let (dir, store) = setup();
         let saved = store.save(None, b"validated").unwrap();
-        let generation = saved.generation.as_deref().unwrap();
+        let generation = saved.generation.as_str();
         checkpoint(&store, generation).unwrap();
         let original = checkpoint_path(dir.path());
         let token = store.prepare_backup_rebuild(generation).unwrap();
@@ -669,7 +703,7 @@ fn reconstruction_rejects_changed_primary_backup_or_selector_without_publication
 fn a_second_writer_expires_review_even_with_the_new_primary_generation() {
     let (dir, store) = setup();
     let first = store.save(None, b"reviewed").unwrap();
-    let generation = first.generation.as_deref().unwrap();
+    let generation = first.generation.as_str();
     checkpoint(&store, generation).unwrap();
     let backup = checkpoint_path(dir.path());
     let backup_bytes = fs::read(&backup).unwrap();
@@ -677,7 +711,7 @@ fn a_second_writer_expires_review_even_with_the_new_primary_generation() {
 
     let other = ConfigurationStore::open_existing(configuration(dir.path())).unwrap();
     let newer = other.save(Some(generation), b"latest").unwrap();
-    for expected in [generation, newer.generation.as_deref().unwrap()] {
+    for expected in [generation, newer.generation.as_str()] {
         assert_eq!(
             failure(store.rebuild_backup(expected, &review)).code,
             ErrorCode::BackupChanged
@@ -696,7 +730,7 @@ fn a_second_writer_expires_review_even_with_the_new_primary_generation() {
     fs::remove_file(journal).unwrap();
     assert_eq!(checkpoint_path(dir.path()), backup);
     assert_eq!(fs::read(backup).unwrap(), backup_bytes);
-    assert_eq!(store.load().unwrap(), newer);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(newer.clone()));
 }
 
 #[test]
@@ -704,7 +738,7 @@ fn unreviewed_primary_sidecars_expire_backup_rebuild_review_without_consuming_ev
     for suffix in ["-journal", "-wal", "-shm"] {
         let (dir, store) = setup();
         let saved = store.save(None, b"reviewed").unwrap();
-        let generation = saved.generation.as_deref().unwrap();
+        let generation = saved.generation.as_str();
         checkpoint(&store, generation).unwrap();
         let backup = checkpoint_path(dir.path());
         let backup_bytes = fs::read(&backup).unwrap();
@@ -746,7 +780,7 @@ fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
             ("-wal", true, true),
         ] {
             let (dir, store, saved) = setup_legacy(b"valid primary");
-            let generation = saved.generation.as_deref().unwrap();
+            let generation = saved.generation.as_str();
             let selector = dir.path().join("active-backup");
             let path = install_legacy_checkpoint(dir.path(), !legacy);
             if desktop_metadata {
@@ -816,7 +850,7 @@ fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
             );
             assert_eq!(family.each_ref().map(|file| fs::read(file).ok()), retained);
             assert_eq!(fs::read(&selector).ok(), selected);
-            assert_eq!(store.load().unwrap(), saved);
+            assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
         }
     }
 }
@@ -825,7 +859,7 @@ fn readable_foreign_and_newer_checkpoints_cannot_be_rebuilt() {
 #[test]
 fn desktop_metadata_keeps_legacy_backup_review_and_restore_available() {
     let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     let legacy = install_legacy_checkpoint(dir.path(), false);
     let directory = legacy.parent().unwrap();
     let original = fs::read(&legacy).unwrap();
@@ -862,7 +896,7 @@ fn desktop_metadata_keeps_legacy_backup_review_and_restore_available() {
 #[test]
 fn desktop_metadata_does_not_disambiguate_an_orphaned_versioned_family() {
     let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     let path = install_legacy_checkpoint(dir.path(), true);
     let directory = path.parent().unwrap();
     let legacy = directory.join("snapshot.sqlite");
@@ -898,7 +932,7 @@ fn candidate_metadata_distinguishes_dangling_and_invalid_backup_selectors() {
         let (directory, store) = setup();
         let root = directory.path();
         let saved = store.save(None, b"verified checkpoint").unwrap();
-        checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+        checkpoint(&store, saved.generation.as_str()).unwrap();
         let selector = root.join("active-backup-v2");
         fs::write(&selector, marker).unwrap();
 
@@ -934,7 +968,7 @@ fn candidate_metadata_distinguishes_dangling_and_invalid_backup_selectors() {
 #[test]
 fn legacy_fixed_checkpoint_remains_readable_and_is_retained_during_reconstruction() {
     let (dir, store, saved) = setup_legacy(b"legacy checkpoint");
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     let legacy = install_legacy_checkpoint(dir.path(), false);
     let metadata = dir.path().join("Backups/desktop.ini");
     fs::write(&metadata, b"desktop metadata").unwrap();
@@ -959,12 +993,14 @@ fn legacy_fixed_checkpoint_remains_readable_and_is_retained_during_reconstructio
 fn ordinary_checkpoint_rotation_does_not_accumulate_healthy_copies() {
     let (dir, store) = setup();
     let first = store.save(None, b"first").unwrap();
-    checkpoint(&store, first.generation.as_deref().unwrap()).unwrap();
+    checkpoint(&store, first.generation.as_str()).unwrap();
     let path = checkpoint_path(dir.path());
     let mut current = first;
     for payload in [b"second".as_slice(), b"third", b"fourth"] {
-        current = store.save(current.generation.as_deref(), payload).unwrap();
-        let checkpoint = checkpoint(&store, current.generation.as_deref().unwrap()).unwrap();
+        current = store
+            .save(Some(current.generation.as_str()), payload)
+            .unwrap();
+        let checkpoint = checkpoint(&store, current.generation.as_str()).unwrap();
         assert_eq!(checkpoint.snapshot, current);
         assert_eq!(checkpoint_path(dir.path()), path);
         assert_eq!(
@@ -979,7 +1015,7 @@ fn ordinary_checkpoint_rotation_does_not_accumulate_healthy_copies() {
 fn invalid_checkpoint_column_types_are_reconstructible_data_failures() {
     for value in ["42", "'not an opaque blob'"] {
         let (dir, store, saved) = setup_legacy(b"validated primary");
-        let generation = saved.generation.as_deref().unwrap();
+        let generation = saved.generation.as_str();
         let old = install_legacy_checkpoint(dir.path(), true);
         let connection = rusqlite::Connection::open(&old).unwrap();
         connection
@@ -1038,7 +1074,7 @@ fn verified_rows_require_unique_ownership_and_bounded_blob_payloads() {
 fn malformed_checkpoint_selector_is_captured_before_reconstruction() {
     let (dir, store) = setup();
     let saved = store.save(None, b"verified primary").unwrap();
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     checkpoint(&store, generation).unwrap();
     let old = checkpoint_path(dir.path());
     let bytes = fs::read(&old).unwrap();
@@ -1083,7 +1119,7 @@ fn missing_selection_with_retained_backup_requires_explicit_restore() {
     for keep_empty_generations in [false, true] {
         let (dir, store) = setup();
         let saved = store.save(None, b"backed up data").unwrap();
-        checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+        checkpoint(&store, saved.generation.as_str()).unwrap();
         let backup_path = checkpoint_path(dir.path());
         let backup_bytes = fs::read(&backup_path).unwrap();
         fs::remove_file(dir.path().join("active-generation-v2")).unwrap();
@@ -1104,7 +1140,10 @@ fn missing_selection_with_retained_backup_requires_explicit_restore() {
         let restored = reopened.restore_backup(&backup.token).unwrap();
         assert_eq!(restored.payload, saved.payload);
         assert_ne!(restored.generation, saved.generation);
-        assert_eq!(reopened.load().unwrap(), restored);
+        assert_eq!(
+            reopened.load().unwrap(),
+            Snapshot::Initialized(restored.clone())
+        );
         assert_eq!(fs::read(&backup_path).unwrap(), backup_bytes);
     }
 }
@@ -1134,15 +1173,15 @@ fn empty_managed_directories_do_not_prevent_first_initialization() {
     for name in ["GenerationsV2", "BackupsV2", "Recovery"] {
         filesystem::directory(&dir.path().join(name)).unwrap();
     }
-    assert_eq!(store.load().unwrap().generation, None);
+    assert_eq!(store.load().unwrap(), Snapshot::Uninitialized);
     let saved = store.save(None, b"first value").unwrap();
-    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
 }
 #[test]
 fn corrupted_selected_store_retains_raw_files_and_restores_without_replacing_them() {
     let (dir, store) = setup();
     let a = store.save(None, b"safe").unwrap();
-    let backup = checkpoint(&store, a.generation.as_deref().unwrap()).unwrap();
+    let backup = checkpoint(&store, a.generation.as_str()).unwrap();
     let old = selected(dir.path());
     assert_eq!(backup.snapshot, a);
     let family = [
@@ -1190,7 +1229,7 @@ fn missing_or_invalid_selected_generation_never_seeds_an_empty_store() {
     );
     fs::write(dir.path().join("active-generation-v2"), b"../../elsewhere").unwrap();
     assert_eq!(failure(store.load()).code, ErrorCode::InvalidStoredData);
-    assert!(a.generation.is_some());
+    assert!(!a.generation.is_empty());
 }
 #[cfg(feature = "legacy-sqlite")]
 #[test]
@@ -1260,14 +1299,17 @@ fn checked_save_holds_the_lease_and_rejection_leaves_the_selection_untouched() {
     assert!(!directory.path().join("active-generation-v2").exists());
 
     let initial = store.save(None, b"initial").unwrap();
-    let expected = initial.generation.as_deref();
+    let expected = Some(initial.generation.as_str());
     let database = selected(directory.path());
     let original = fs::read(&database).unwrap();
     assert_eq!(
         store.save_generation_checked(expected, b"replacement", reject),
         Err(Rejection::Host)
     );
-    assert_eq!(store.load().unwrap(), initial);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(initial.clone())
+    );
     assert_eq!(selected(directory.path()), database);
     assert_eq!(fs::read(database).unwrap(), original);
 }
@@ -1292,7 +1334,7 @@ fn invalid_limits_unowned_directories_and_missing_backups_are_conservative() {
         failure(store.save(None, &vec![0; 1025])).code,
         ErrorCode::InvalidConfiguration
     );
-    assert_eq!(store.load().unwrap().payload, None);
+    assert_eq!(store.load().unwrap(), Snapshot::Uninitialized);
 }
 #[cfg(unix)]
 #[test]
@@ -1310,7 +1352,7 @@ fn parent_alias_can_create_a_private_nested_root_save_and_reopen() {
         .join("new-parent/ConfigurationStorage");
     let store = ConfigurationStore::open(configuration(&supplied)).unwrap();
     assert_eq!(store.configuration().directory, resolved);
-    assert_eq!(store.load().unwrap().payload, None);
+    assert_eq!(store.load().unwrap(), Snapshot::Uninitialized);
     for directory in [&resolved, resolved.parent().unwrap()] {
         assert_eq!(
             fs::metadata(directory).unwrap().permissions().mode() & 0o777,
@@ -1321,7 +1363,10 @@ fn parent_alias_can_create_a_private_nested_root_save_and_reopen() {
     for root in [&supplied, &resolved] {
         let reopened = ConfigurationStore::open(configuration(root)).unwrap();
         assert_eq!(reopened.configuration().directory, resolved);
-        assert_eq!(reopened.load().unwrap(), saved);
+        assert_eq!(
+            reopened.load().unwrap(),
+            Snapshot::Initialized(saved.clone())
+        );
     }
     let mut foreign = configuration(&supplied);
     foreign.owner = "another.owner".into();
@@ -1329,7 +1374,7 @@ fn parent_alias_can_create_a_private_nested_root_save_and_reopen() {
         failure(ConfigurationStore::open(foreign)).code,
         ErrorCode::OwnerMismatch
     );
-    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
 }
 
 #[cfg(unix)]
@@ -1352,15 +1397,24 @@ fn retargeting_a_parent_alias_cannot_redirect_an_opened_store() {
 
     fs::remove_file(&alias).unwrap();
     symlink(&other, &alias).unwrap();
-    assert_eq!(store.load().unwrap(), first);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(first.clone()));
     let updated = store
-        .save(first.generation.as_deref(), b"still original")
+        .save(Some(first.generation.as_str()), b"still original")
         .unwrap();
     let direct = ConfigurationStore::open(configuration(&original.join(suffix))).unwrap();
-    assert_eq!(direct.load().unwrap(), updated);
-    assert_eq!(other_store.load().unwrap(), other_saved);
+    assert_eq!(
+        direct.load().unwrap(),
+        Snapshot::Initialized(updated.clone())
+    );
+    assert_eq!(
+        other_store.load().unwrap(),
+        Snapshot::Initialized(other_saved.clone())
+    );
     let reopened = ConfigurationStore::open(configuration(&alias.join(suffix))).unwrap();
-    assert_eq!(reopened.load().unwrap(), other_saved);
+    assert_eq!(
+        reopened.load().unwrap(),
+        Snapshot::Initialized(other_saved.clone())
+    );
 }
 
 #[cfg(unix)]
@@ -1457,14 +1511,20 @@ fn valid_utf16_sqlite_envelope_can_be_read_and_updated() {
     connection.close().unwrap();
     let bytes = fs::read(imported).unwrap();
     fs::write(&path, &bytes).unwrap();
-    assert_eq!(store.load().unwrap(), expected);
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(expected.clone())
+    );
     assert_eq!(fs::read(&path).unwrap(), bytes);
     store.migrate_legacy().unwrap();
     let updated = store
-        .save(expected.generation.as_deref(), b"\x00\xff")
+        .save(Some(expected.generation.as_str()), b"\x00\xff")
         .unwrap();
-    assert_eq!(updated.payload.as_deref(), Some(b"\x00\xff".as_slice()));
-    assert_eq!(store.load().unwrap(), updated);
+    assert_eq!(updated.payload.as_slice(), b"\x00\xff".as_slice());
+    assert_eq!(
+        store.load().unwrap(),
+        Snapshot::Initialized(updated.clone())
+    );
     assert!(!dir.path().join("Recovery").exists());
 }
 
@@ -1520,7 +1580,7 @@ fn unexpected_backup_trigger_cannot_change_restored_payload_or_generation() {
         ErrorCode::InvalidStoredData
     );
     assert_eq!(selected(dir.path()), selected_before);
-    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(saved.clone()));
     assert_eq!(fs::read(path).unwrap(), before);
 }
 
@@ -1538,7 +1598,7 @@ fn recovery_tokens_bind_raw_damage_absence_and_sidecars_without_opening_selected
     ] {
         let (dir, store) = setup();
         let saved = store.save(None, b"recover").unwrap();
-        let validated = checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+        let validated = checkpoint(&store, saved.generation.as_str()).unwrap();
         let old = selected(dir.path());
         match change {
             "corrupt" => fs::write(&old, b"corrupt database bytes").unwrap(),
@@ -1569,7 +1629,10 @@ fn recovery_tokens_bind_raw_damage_absence_and_sidecars_without_opening_selected
         let restored = store.restore_backup(&refreshed.token).unwrap();
         assert_eq!(restored.payload, saved.payload, "{change}");
         assert_ne!(restored.generation, saved.generation, "{change}");
-        assert_eq!(store.load().unwrap(), restored);
+        assert_eq!(
+            store.load().unwrap(),
+            Snapshot::Initialized(restored.clone())
+        );
         match change {
             "corrupt" => assert_eq!(fs::read(&old).unwrap(), b"corrupt database bytes"),
             "missing" => assert!(!old.exists()),
@@ -1592,7 +1655,7 @@ fn recovery_tokens_bind_raw_damage_absence_and_sidecars_without_opening_selected
 fn fingerprints_stream_all_bytes_and_distinguish_missing_from_empty_files() {
     let (dir, store) = setup();
     let saved = store.save(None, b"recover").unwrap();
-    checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+    checkpoint(&store, saved.generation.as_str()).unwrap();
     let path = selected(dir.path());
     let mut raw = vec![7; 256 * 1024 + 17];
     fs::write(&path, &raw).unwrap();
@@ -1633,7 +1696,7 @@ fn raw_family_member_changes_and_removal_invalidate_validation() {
     for suffix in ["", "-journal", "-wal", "-shm"] {
         let (dir, store) = setup();
         let saved = store.save(None, b"recover").unwrap();
-        checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+        checkpoint(&store, saved.generation.as_str()).unwrap();
         let path = filesystem::family_member(&selected(dir.path()), suffix);
         fs::write(&path, b"first raw bytes").unwrap();
         let first = store.read_backup().unwrap();
@@ -1663,16 +1726,18 @@ fn backup_sidecars_are_preserved_and_refused_without_consumption_or_publication(
     for suffix in ["-journal", "-wal", "-shm"] {
         let (dir, store) = setup();
         let saved = store.save(None, b"backup").unwrap();
-        let validated = checkpoint(&store, saved.generation.as_deref().unwrap()).unwrap();
+        let validated = checkpoint(&store, saved.generation.as_str()).unwrap();
         let backup_path = checkpoint_path(dir.path());
         let original = fs::read(&backup_path).unwrap();
-        let newer = store.save(saved.generation.as_deref(), b"newer").unwrap();
+        let newer = store
+            .save(Some(saved.generation.as_str()), b"newer")
+            .unwrap();
         let selected_before = selected(dir.path());
         let sidecar = filesystem::family_member(&backup_path, suffix);
         fs::write(&sidecar, b"must remain raw").unwrap();
         for result in [
             store.read_backup().map(|_| ()),
-            checkpoint(&store, newer.generation.as_deref().unwrap()).map(|_| ()),
+            checkpoint(&store, newer.generation.as_str()).map(|_| ()),
             store.restore_backup(&validated.token).map(|_| ()),
         ] {
             let error = failure(result);
@@ -1694,7 +1759,7 @@ fn backup_sidecars_are_preserved_and_refused_without_consumption_or_publication(
         assert_eq!(fs::read(&backup_path).unwrap(), original);
         assert_eq!(fs::read(&sidecar).unwrap(), b"must remain raw");
         assert_eq!(selected(dir.path()), selected_before);
-        assert_eq!(store.load().unwrap(), newer);
+        assert_eq!(store.load().unwrap(), Snapshot::Initialized(newer.clone()));
     }
 }
 
@@ -1726,7 +1791,9 @@ fn a_live_backup_wal_is_captured_before_any_sqlite_read_or_replacement() {
     let (dir, store, saved) = setup_legacy(b"backup");
     store.migrate_legacy().unwrap();
     let path = install_legacy_checkpoint(dir.path(), true);
-    let newer = store.save(saved.generation.as_deref(), b"newer").unwrap();
+    let newer = store
+        .save(Some(saved.generation.as_str()), b"newer")
+        .unwrap();
     let external = rusqlite::Connection::open(&path).unwrap();
     external
         .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
@@ -1742,7 +1809,7 @@ fn a_live_backup_wal_is_captured_before_any_sqlite_read_or_replacement() {
         let bytes = fs::read(&member).unwrap();
         (member, bytes)
     });
-    let error = failure(checkpoint(&store, newer.generation.as_deref().unwrap()));
+    let error = failure(checkpoint(&store, newer.generation.as_str()));
     assert_eq!(error.code, ErrorCode::InvalidStoredData);
     let capture = error.recovery_directory.unwrap();
     for (member, bytes) in &family {
@@ -1752,7 +1819,7 @@ fn a_live_backup_wal_is_captured_before_any_sqlite_read_or_replacement() {
             *bytes
         );
     }
-    assert_eq!(store.load().unwrap(), newer);
+    assert_eq!(store.load().unwrap(), Snapshot::Initialized(newer.clone()));
     external.close().unwrap();
 }
 
@@ -1782,9 +1849,7 @@ fn reported_failure_keeps_the_only_pre_open_capture_of_each_selected_family() {
             let result = match operation {
                 "load" => store.load().map(|_| ()),
                 "migrate" => store.migrate_legacy(),
-                "create-backup" => {
-                    checkpoint(&store, saved.generation.as_deref().unwrap()).map(|_| ())
-                }
+                "create-backup" => checkpoint(&store, saved.generation.as_str()).map(|_| ()),
                 _ => unreachable!(),
             };
             let error = failure(result);
@@ -1824,7 +1889,7 @@ fn reported_failure_keeps_the_only_pre_open_capture_of_each_selected_family() {
 fn unrelated_backup_entries_do_not_block_or_invalidate_reconstruction() {
     let (dir, store) = setup();
     let saved = store.save(None, b"verified primary").unwrap();
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     checkpoint(&store, generation).unwrap();
     let old = checkpoint_path(dir.path());
     let bytes = fs::read(&old).unwrap();
@@ -1852,7 +1917,7 @@ fn unrelated_backup_entries_do_not_block_or_invalidate_reconstruction() {
 #[test]
 fn ambiguous_backup_review_still_binds_orphaned_managed_sidecars() {
     let (dir, store, saved) = setup_legacy(b"verified primary");
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     install_legacy_checkpoint(dir.path(), true);
     let marker = dir.path().join("active-backup");
     fs::remove_file(&marker).unwrap();
@@ -1871,7 +1936,7 @@ fn ambiguous_backup_review_still_binds_orphaned_managed_sidecars() {
 fn reconstruction_does_not_replace_a_damaged_selector_if_capture_failed() {
     let (dir, store) = setup();
     let saved = store.save(None, b"verified primary").unwrap();
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     checkpoint(&store, generation).unwrap();
     let marker = dir.path().join("active-backup-v2");
     fs::write(&marker, b"damaged selector").unwrap();
@@ -1892,7 +1957,7 @@ fn reconstruction_does_not_replace_a_damaged_selector_if_capture_failed() {
 #[test]
 fn oversized_legacy_sidecar_blocks_read_capture_and_restore_review_without_mutation() {
     let (dir, store, saved) = setup_legacy(b"verified primary");
-    let generation = saved.generation.as_deref().unwrap();
+    let generation = saved.generation.as_str();
     install_legacy_checkpoint(dir.path(), true);
     let primary = selected(dir.path());
     let original = fs::read(&primary).unwrap();
