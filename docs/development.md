@@ -32,7 +32,7 @@ dependencies](https://github.com/naviapps/sdk-tooling/blob/main/docs/REFERENCE.m
 in the producer Cargo home before running the independent Git dependency check:
 
 ```sh
-mise run sdk-tooling -- rust-c-consumers --language rust
+mise run sdk-tooling -- rust-consumers
 ```
 
 The fixture resolves a fresh Cargo lock at the exact SDK commit and tests
@@ -44,7 +44,7 @@ If the checkout is shallow, provide a complete local repository or bundle
 containing its exact commit:
 
 ```sh
-mise run sdk-tooling -- rust-c-consumers --language rust \
+mise run sdk-tooling -- rust-consumers \
   --git-source /absolute/verified/configuration-storage.bundle \
   --evidence /absolute/owned-artifacts/storage-rust-consumer.json
 ```
