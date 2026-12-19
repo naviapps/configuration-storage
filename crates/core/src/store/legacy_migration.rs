@@ -20,7 +20,7 @@ impl ConfigurationStore {
     /// An already native primary keeps its selection while its legacy checkpoint
     /// is converted independently.
     pub fn migrate_legacy(&self) -> Result<(), Failure> {
-        let (_lease, layout) = self.lock_existing()?;
+        let (_lease, layout) = self.lock()?;
         let native_selector = self.root().join(Layout::Native.active_backup());
         if layout == Layout::Native && filesystem::exists(&native_selector)? {
             let path = self.backup_path_at(self.root(), Layout::Native)?;

@@ -91,10 +91,10 @@ pub enum CheckpointAction {
 /// Thread-safe, file-owned store. Hosts own payload validation and save scheduling.
 pub struct ConfigurationStore {
     pub(crate) configuration: Configuration,
-    admission: Admission,
 }
 impl ConfigurationStore {
     /// Open an owned root, or initialize ownership in an empty root.
+    /// Subsequent operations require the existing lock.
     pub fn open(configuration: Configuration) -> Result<Self, Failure> {
         Self::open_with_admission(configuration, Admission::CreateOrOpen)
     }
@@ -117,17 +117,14 @@ impl ConfigurationStore {
         }
         let (root, root_exists) = filesystem::resolve_root(&configuration.directory)?;
         configuration.directory = root;
-        let store = Self {
-            configuration,
-            admission,
-        };
+        let store = Self { configuration };
         match admission {
             Admission::CreateOrOpen => store.initialize()?,
             Admission::ExistingOnly => {
                 if !root_exists {
                     return Err(Failure::new(ErrorCode::StoreMissing));
                 }
-                let (_lease, _) = store.lock_existing()?;
+                let (_lease, _) = store.lock()?;
             }
         }
         Ok(store)
@@ -200,12 +197,6 @@ impl ConfigurationStore {
         layout.require_decoder()
     }
 
-    fn lock_existing(&self) -> Result<(fs::File, Layout), Failure> {
-        self.layout()?;
-        let lease = filesystem::existing_lock(self.root())?;
-        Ok((lease, self.layout()?))
-    }
-
     pub fn configuration(&self) -> &Configuration {
         &self.configuration
     }
@@ -213,13 +204,10 @@ impl ConfigurationStore {
         &self.configuration.directory
     }
     pub(crate) fn lock(&self) -> Result<(fs::File, Layout), Failure> {
-        if matches!(self.admission, Admission::ExistingOnly) {
-            return self.lock_existing();
-        }
         self.layout()?;
         #[cfg(test)]
         tests::phase(tests::Phase::BeforeOwnedLock);
-        let lease = filesystem::lock(self.root())?;
+        let lease = filesystem::existing_lock(self.root())?;
         Ok((lease, self.layout()?))
     }
     fn selected(&self, layout: Layout) -> Result<Option<PathBuf>, Failure> {

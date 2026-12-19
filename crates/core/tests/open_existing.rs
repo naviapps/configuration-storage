@@ -191,7 +191,7 @@ fn existing_admission_distinguishes_owned_empty_from_initialized_and_requires_th
 {
     let parent = fixture();
     let directory = parent.path().join("store");
-    drop(ConfigurationStore::open(config(&directory)).unwrap());
+    let initialized = ConfigurationStore::open(config(&directory)).unwrap();
     let lock_path = directory.join("store.lock");
     fs::write(&lock_path, b"lock sentinel").unwrap();
     let before = entries(&directory);
@@ -223,6 +223,14 @@ fn existing_admission_distinguishes_owned_empty_from_initialized_and_requires_th
     assert_eq!(fs::read(&lock_path).unwrap(), b"lock sentinel");
 
     fs::remove_file(&lock_path).unwrap();
+    assert_eq!(
+        failure(initialized.load()).code,
+        ErrorCode::InvalidStoredData
+    );
+    assert_eq!(
+        failure(initialized.save(saved.generation.as_deref(), b"replacement")).code,
+        ErrorCode::InvalidStoredData
+    );
     assert_eq!(failure(reopened.load()).code, ErrorCode::InvalidStoredData);
     assert_eq!(
         failure(ConfigurationStore::open_existing(config(&directory))).code,

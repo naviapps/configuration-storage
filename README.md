@@ -64,7 +64,9 @@ byte through 64 MiB. Oversized saves and restores fail before publication.
 `ConfigurationStore::open` opens an owned store or claims an empty root.
 Use `ConfigurationStore::open_existing` to require an existing owned root.
 Existing-only admission checks ownership and locking without creating either
-the root or the lock. Snapshot validation happens during subsequent operations.
+the root or the lock. After either admission path, subsequent operations require
+the existing lock and recheck ownership. Snapshot validation happens during
+subsequent operations.
 An absent root reports `StoreMissing`; an unclaimed or foreign root reports
 `OwnerMismatch`.
 
