@@ -1,0 +1,10 @@
+/.swiftlint/RemoteConfigCache/
+/target/
+/.build/
+/.native-build/
+/Artifacts/
+/build/
+/.swiftpm/
+/Package.resolved
+**/__pycache__/
+.DS_Store

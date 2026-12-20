@@ -1,0 +1,31 @@
+[tooling]
+revision = "874d4a391e895ca9983234cae0c63295d56fd68a"
+
+[checks.rust_consumers]
+git_url = "https://github.com/naviapps/configuration-storage.git"
+rust_packages = ["configuration-storage"]
+
+[distribution.macos]
+commands = [
+  ["mise", "run", "check-quality"],
+  ["sdk-tooling", "rust-consumers"],
+]
+
+[distribution.windows]
+commands = [
+  ["rustup", "install", "--no-self-update"],
+  ["rustup", "target", "add", "x86_64-pc-windows-msvc"],
+  ["cargo", "fetch", "--locked", "--target", "x86_64-pc-windows-msvc"],
+  [
+    "cargo",
+    "test",
+    "--workspace",
+    "--features",
+    "legacy-sqlite",
+    "--locked",
+    "--offline",
+    "--target",
+    "x86_64-pc-windows-msvc",
+  ],
+  ["sdk-tooling", "rust-consumers", "--windows-architecture", "x64"],
+]
