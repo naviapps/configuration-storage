@@ -368,6 +368,37 @@ fn new_copy_discards_staging_if_the_host_check_fails() {
 }
 
 #[test]
+fn guarded_copy_refuses_outputs_inside_the_store_even_through_a_directory_alias() {
+    let workspace = tempfile::tempdir().unwrap();
+    let store = workspace.path().join("ConfigurationStorage");
+    fs::create_dir_all(store.join("BackupsV2")).unwrap();
+    let rejected = |path: &Path| {
+        assert_eq!(
+            RecoveryDestination::resolve(&store, path, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRecoveryDestination,
+        );
+    };
+    rejected(&store.join("BackupsV2/new.recovery"));
+
+    let folded = workspace.path().join("configurationstorage");
+    if folded.is_dir() {
+        rejected(&folded.join("new.recovery"));
+    }
+    #[cfg(unix)]
+    {
+        let alias = workspace.path().join("alias");
+        std::os::unix::fs::symlink(&store, &alias).unwrap();
+        rejected(&alias.join("new.recovery"));
+    }
+    assert!(
+        RecoveryDestination::resolve(&store, &workspace.path().join("copy.recovery"), false)
+            .is_ok()
+    );
+}
+
+#[test]
 fn guarded_copy_reserves_the_name_of_a_missing_protected_directory() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("Configuration");

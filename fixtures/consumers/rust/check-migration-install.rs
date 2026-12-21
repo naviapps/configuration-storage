@@ -59,6 +59,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .join("bin")
         .join(format!("{MIGRATION_COMMAND}{EXE_SUFFIX}"));
     migration_export::verify_export(&fixture, &executable)?;
-    println!("Installed configuration-storage-migrate exported the opaque checkpoint.");
+    println!("Installed configuration-storage-migrate listed and exported the selected snapshots.");
     Ok(())
 }
