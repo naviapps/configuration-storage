@@ -90,6 +90,21 @@ a second store handle. The first handle detects the newer snapshot and rejects
 a save based on the old generation. The client restores the checkpoint by ID
 and reopens the store to verify the restored bytes in the default build.
 
+### Legacy SQLite
+
+Repeat the client setup in a fresh directory outside the SDK checkout and any
+Cargo workspace. Use the same published revision and `src/main.rs` fixture. Add
+`features = ["legacy-sqlite"]` to the [Git dependency](../README.md#rust-dependency)
+and run the client with a fresh fixture directory. The client verifies the same
+native store operations with bundled SQLite enabled.
+
+The [storage upgrade guide](RECOVERY.md#storage-upgrade) shows how to install
+`configuration-storage-migrate` from the same revision, upgrade a legacy store,
+list its candidates and export a recovery copy. The
+[maintainer distribution checks](#maintainer-distribution-checks) run the
+[shared migration fixture](../fixtures/consumers/rust/migration_export.rs) with
+the installed command.
+
 ### Maintainer evidence
 
 From a clean, committed checkout, run the independent Git dependency check:
