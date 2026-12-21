@@ -6,5 +6,4 @@
 /build/
 /.swiftpm/
 /Package.resolved
-**/__pycache__/
 .DS_Store
