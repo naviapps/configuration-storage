@@ -27,6 +27,26 @@ SQLite stores and checkpoints. The feature builds bundled SQLite and requires a
 C toolchain for the target. See [storage upgrade](docs/RECOVERY.md#storage-upgrade)
 for the Rust and command-line migration paths.
 
+## Rust toolchain
+
+Install rustup and a native linker for your target. On Windows with the MSVC
+toolchain, install the Microsoft C++ Build Tools and Windows SDK. Put rustup's
+Cargo bin directory first on `PATH` in the terminal you use for the examples.
+
+Use this command on macOS or Linux.
+
+```sh
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+```
+
+Use these commands in Windows PowerShell.
+
+```powershell
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+$cargoBin = Join-Path $cargoHome 'bin'
+$env:PATH = "$cargoBin$([IO.Path]::PathSeparator)$env:PATH"
+```
+
 ## Open a store
 
 ```rust

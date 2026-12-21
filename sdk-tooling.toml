@@ -17,8 +17,6 @@ commands = [
     "legacy-sqlite",
     "--target",
     "host-tuple",
-    "--target-dir",
-    "{temp}/driver-target",
     "--example",
     "check-migration-install",
     "--",

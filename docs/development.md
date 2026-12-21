@@ -48,18 +48,15 @@ mkdir storage-example
 cd storage-example
 ```
 
-Install rustup and a native linker for the Rust target. On Windows with the
-MSVC toolchain, install the Microsoft C++ Build Tools and Windows SDK. Put
-rustup's Cargo bin directory first on `PATH` using the
-[terminal setup for your platform](RECOVERY.md#storage-upgrade).
+Follow the [Rust toolchain setup](../README.md#rust-toolchain).
 
-Before initializing the binary project, save a `rust-toolchain.toml` with the
-Rust release pinned by the reviewed SDK revision. This selects the same
-toolchain for project initialization and the client run.
+Before initializing the binary project, save this `rust-toolchain.toml` in the
+client directory. Copy the `channel` from the
+[SDK toolchain file](../rust-toolchain.toml) at the revision you are using.
 
 ```toml
 [toolchain]
-channel = "1.100.1"
+channel = "<SDK_RUST_VERSION>"
 profile = "minimal"
 ```
 
@@ -125,9 +122,11 @@ need ARM64-hosted MSVC and x64 emulation.
 and hosted distribution plans. Run `mise run check-distribution` for the
 independent Git client on both platforms, unused dependencies and workflow
 checks on macOS, and locked workspace tests with `legacy-sqlite` on Windows x64.
-On both platforms, the plan installs `configuration-storage-migrate` from the
-exact published Git revision in a fresh Cargo home and runs the shared CLI
-fixture. Run the full plan at a published commit.
+On both platforms, the plan builds the fixture driver in the workspace target
+directory. The driver installs `configuration-storage-migrate` from the exact
+published Git revision with its own fresh Cargo home, build and install
+directories, then runs the shared CLI fixture. Run the full plan at a published
+commit.
 Use the SDK workflow for Rust formatting and the other source checks at the
 same commit.
 
