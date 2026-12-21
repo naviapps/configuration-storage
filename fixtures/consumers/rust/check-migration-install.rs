@@ -58,7 +58,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let executable = install
         .join("bin")
         .join(format!("{MIGRATION_COMMAND}{EXE_SUFFIX}"));
-    migration_export::verify_export(&fixture, &executable)?;
-    println!("Installed configuration-storage-migrate listed and exported the selected snapshots.");
+    migration_export::verify_migration(&fixture, &executable)?;
+    println!(
+        "Installed configuration-storage-migrate upgraded and exported the selected snapshots."
+    );
     Ok(())
 }

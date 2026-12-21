@@ -21,6 +21,7 @@ path = "fixtures/consumers/rust/src/main.rs"
 [[example]]
 name = "check-migration-install"
 path = "fixtures/consumers/rust/check-migration-install.rs"
+required-features = ["legacy-sqlite"]
 
 [dependencies]
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"], optional = true }

@@ -29,10 +29,11 @@ The [SDK workflow](../.github/workflows/check.yml) runs Rust checks on macOS and
 Windows x64, and checks local Markdown links. Manual runs can
 select macOS, Windows or both.
 
-The local and installed command checks use the same CLI fixture. It lists the
-selected primary and checkpoint, exports both exact payloads by candidate ID,
-and verifies that a second export preserves an existing destination. To run it
-against the CLI built from the local checkout:
+The local and installed command checks use the same CLI fixture. It upgrades a
+legacy SQLite primary and checkpoint, verifies the original files are preserved,
+and exports both exact payloads by the newly selected candidate IDs. A second
+export verifies that an existing destination is preserved. Run this check against
+the CLI built from the local checkout.
 
 ```sh
 cargo test --locked --offline --features legacy-sqlite --test migration_cli
@@ -125,9 +126,8 @@ and hosted distribution plans. Run `mise run check-distribution` for the
 independent Git client on both platforms, unused dependencies and workflow
 checks on macOS, and locked workspace tests with `legacy-sqlite` on Windows x64.
 On both platforms, the plan installs `configuration-storage-migrate` from the
-exact published Git revision in a fresh Cargo home. The install check uses the
-default SDK to create a checkpoint and a newer active snapshot for the shared
-CLI fixture. Run the full plan at a published commit.
+exact published Git revision in a fresh Cargo home and runs the shared CLI
+fixture. Run the full plan at a published commit.
 Use the SDK workflow for Rust formatting and the other source checks at the
 same commit.
 
