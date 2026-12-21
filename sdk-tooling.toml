@@ -48,8 +48,6 @@ commands = [
     "--locked",
     "--target",
     "x86_64-pc-windows-msvc",
-    "--target-dir",
-    "{temp}/driver-target",
     "--example",
     "check-migration-install",
     "--",
