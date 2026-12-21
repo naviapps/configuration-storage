@@ -9,7 +9,20 @@ rust_packages = ["configuration-storage"]
 commands = [
   ["mise", "run", "check-quality"],
   ["sdk-tooling", "rust-consumers"],
-  ["mise", "run", "_check-migration-install", "--", "{temp}"],
+  [
+    "cargo",
+    "run",
+    "--locked",
+    "--target",
+    "host-tuple",
+    "--target-dir",
+    "{temp}/driver-target",
+    "--example",
+    "check-migration-install",
+    "--",
+    "{temp}",
+    "host-tuple",
+  ],
 ]
 
 [distribution.windows]
@@ -29,4 +42,18 @@ commands = [
     "x86_64-pc-windows-msvc",
   ],
   ["sdk-tooling", "rust-consumers", "--windows-architecture", "x64"],
+  [
+    "cargo",
+    "run",
+    "--locked",
+    "--target",
+    "x86_64-pc-windows-msvc",
+    "--target-dir",
+    "{temp}/driver-target",
+    "--example",
+    "check-migration-install",
+    "--",
+    "{temp}",
+    "x86_64-pc-windows-msvc",
+  ],
 ]

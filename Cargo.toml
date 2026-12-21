@@ -18,6 +18,10 @@ required-features = ["legacy-sqlite"]
 name = "standalone-storage"
 path = "fixtures/consumers/rust/src/main.rs"
 
+[[example]]
+name = "check-migration-install"
+path = "fixtures/consumers/rust/check-migration-install.rs"
+
 [dependencies]
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"], optional = true }
 serde = { version = "1", features = ["derive"] }

@@ -45,19 +45,3 @@ run = [
 [tasks.check-distribution]
 description = "Run the host distribution plan, including the independent Rust client"
 run = [{ task = "sdk-tooling", args = ["distribution", "check"] }]
-
-[tasks._check-migration-install]
-hide = true
-run = '''
-#!/bin/sh
-set -eu
-scratch="$1"
-revision=$(git rev-parse --verify 'HEAD^{commit}')
-mkdir "$scratch/cargo-home" "$scratch/fixture"
-export CARGO_HOME="$scratch/cargo-home"
-cargo install --locked --git https://github.com/naviapps/configuration-storage.git \
-  --rev "$revision" --features legacy-sqlite --bin configuration-storage-migrate \
-  --root "$scratch/install" --target-dir "$scratch/target"
-cargo run --locked --offline --target-dir "$scratch/target" --example standalone-storage -- \
-  "$scratch/fixture" "$scratch/install/bin/configuration-storage-migrate"
-'''
