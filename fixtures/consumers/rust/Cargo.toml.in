@@ -1,0 +1,10 @@
+[package]
+name = "sdk-rust-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+legacy-sqlite = ["configuration-storage/legacy-sqlite"]

@@ -100,7 +100,9 @@ mise run sdk-tooling -- rust-consumers
 
 The client resolves the exact SDK commit through a local Git mirror and fetches
 dependencies from crates.io into a fresh Cargo home. It then builds the fixture
-offline using the resulting lockfile.
+offline using the resulting lockfile. It runs the fixture with the default
+dependency and with `legacy-sqlite` enabled. The default graph excludes SQLite,
+and the legacy build requires the bundled SQLite feature and a C compiler.
 
 If the checkout is shallow, provide a complete local repository or bundle
 containing its exact commit:

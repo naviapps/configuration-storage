@@ -5,6 +5,15 @@ revision = "cfae8979e3b89fcf4978b24547738830c340f491"
 git_url = "https://github.com/naviapps/configuration-storage.git"
 rust_packages = ["configuration-storage"]
 
+[checks.rust_consumers.rust_modes.native]
+packages = ["configuration-storage"]
+excluded_packages = ["rusqlite", "libsqlite3-sys"]
+
+[checks.rust_consumers.rust_modes.legacy-sqlite]
+packages = ["configuration-storage"]
+features = ["legacy-sqlite"]
+required_features = { configuration-storage = ["legacy-sqlite"], rusqlite = ["bundled"] }
+
 [distribution.macos]
 commands = [
   ["mise", "run", "check-quality"],
