@@ -1,5 +1,5 @@
 #[cfg(feature = "legacy-sqlite")]
-use crate::database::{self, SnapshotRead};
+use crate::legacy_sqlite::{self, SnapshotRead};
 use crate::{
     BackupPreparation, BackupSnapshot, Configuration, ErrorCode, Failure, InitializedSnapshot,
     MAXIMUM_PAYLOAD_BYTES, Snapshot, digest_hex,
@@ -21,7 +21,6 @@ use uuid::Uuid;
 mod legacy_migration;
 
 #[cfg(test)]
-#[path = "store_tests.rs"]
 mod tests;
 
 #[derive(Clone, Copy)]
@@ -308,8 +307,10 @@ impl ConfigurationStore {
     ) -> Result<VerifiedSnapshot, Failure> {
         match layout {
             #[cfg(feature = "legacy-sqlite")]
-            Layout::Legacy => database::read_captured(path, &self.configuration, _expected_family)
-                .map(|(row, _)| row),
+            Layout::Legacy => {
+                legacy_sqlite::read_captured(path, &self.configuration, _expected_family)
+                    .map(|(row, _)| row)
+            }
             #[cfg(not(feature = "legacy-sqlite"))]
             Layout::Legacy => Err(Failure::new(ErrorCode::LegacyMigrationRequired)),
             Layout::Native => native_snapshot::read(path, &self.configuration),
@@ -725,7 +726,7 @@ impl ConfigurationStore {
         }
         let snapshot = match revision.backup_layout {
             #[cfg(feature = "legacy-sqlite")]
-            Layout::Legacy => database::with_snapshot(
+            Layout::Legacy => legacy_sqlite::with_snapshot(
                 &captured,
                 &self.configuration,
                 SnapshotRead::VerifiedReadOnly,
@@ -1008,7 +1009,7 @@ impl ConfigurationStore {
         // SQLite may recover only this verified private copy, leaving the old family intact.
         let reviewed = match layout {
             #[cfg(feature = "legacy-sqlite")]
-            Layout::Legacy => database::with_snapshot(
+            Layout::Legacy => legacy_sqlite::with_snapshot(
                 &captured,
                 &self.configuration,
                 SnapshotRead::InspectionCopy,

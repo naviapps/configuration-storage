@@ -1,8 +1,8 @@
 use super::{BackupRevision, ConfigurationStore, OWNER_MARKER};
 use crate::{
-    ErrorCode, Failure, database,
+    ErrorCode, Failure,
     filesystem::{self, BackupSelection, Layout},
-    native_snapshot,
+    legacy_sqlite, native_snapshot,
     snapshot::VerifiedSnapshot,
 };
 use sha2::{Digest, Sha256};
@@ -83,10 +83,10 @@ impl ConfigurationStore {
                 let path = self.root().join(layout.backups()).join(name);
                 let workspace = self.stage_backup_for_review(&path, revision)?;
                 let copied = workspace.path().join(layout.backups()).join(name);
-                database::with_snapshot(
+                legacy_sqlite::with_snapshot(
                     &copied,
                     &self.configuration,
-                    database::SnapshotRead::InspectionCopy,
+                    legacy_sqlite::SnapshotRead::InspectionCopy,
                     |record| Ok(Some(record.into_owned())),
                 )
             }

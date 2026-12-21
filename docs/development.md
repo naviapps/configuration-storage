@@ -19,7 +19,8 @@ mise run check
 `mise run check` and `mise run check-source` run formatting, Clippy and offline
 tests in both the default and `legacy-sqlite` builds. For a faster check while
 editing, run `cargo check --workspace --all-targets --locked --offline`. The
-storage crate and its recovery tests live in `crates/core/`.
+storage crate is at the repository root, with source in `src/` and
+integration tests in `tests/`.
 
 Run `mise run check-quality` to check unused Rust dependencies and GitHub Actions
 workflows.

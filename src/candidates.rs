@@ -346,7 +346,7 @@ impl ConfigurationStore {
                 #[cfg(feature = "legacy-sqlite")]
                 Layout::Legacy => {
                     filesystem::check_raw_family_size(&path)?;
-                    crate::database::read_captured(&path, &self.configuration, None)?
+                    crate::legacy_sqlite::read_captured(&path, &self.configuration, None)?
                 }
                 #[cfg(not(feature = "legacy-sqlite"))]
                 Layout::Legacy => return Err(Failure::new(ErrorCode::LegacyMigrationRequired)),

@@ -1,8 +1,8 @@
 //! Opaque configuration snapshots with transactional writes and non-destructive recovery.
 mod candidates;
-#[cfg(feature = "legacy-sqlite")]
-mod database;
 mod filesystem;
+#[cfg(feature = "legacy-sqlite")]
+mod legacy_sqlite;
 mod native_snapshot;
 mod record;
 mod recovery;

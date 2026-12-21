@@ -14,7 +14,7 @@ save scheduling and recovery decisions.
 ## Rust dependency
 
 Pin the crate to a reviewed revision. Substitute its full published commit SHA.
-The [workspace manifest](Cargo.toml) declares the minimum Rust version.
+The [package manifest](Cargo.toml) declares the minimum Rust version.
 
 ```toml
 [dependencies]
