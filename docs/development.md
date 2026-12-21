@@ -40,12 +40,25 @@ cargo test --locked --offline --features legacy-sqlite --test migration_cli
 
 ## Independent Rust client
 
-Create a binary project from a directory outside the SDK checkout and any
-Cargo workspace.
+Create a directory outside the SDK checkout and any Cargo workspace.
 
 ```sh
-cargo new --edition 2024 storage-example
+mkdir storage-example
 cd storage-example
+```
+
+Before initializing the binary project, save a `rust-toolchain.toml` with the
+Rust release pinned by the reviewed SDK revision. With rustup, this selects
+the same toolchain for project initialization and the client run.
+
+```toml
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+```
+
+```sh
+cargo init --edition 2024
 ```
 
 Add [the default Git dependency](../README.md#rust-dependency) to `Cargo.toml`.
