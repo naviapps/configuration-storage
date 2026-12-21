@@ -1,5 +1,6 @@
 use configuration_storage::{
-    Configuration, ConfigurationStore, Snapshot, SnapshotCandidateSource, read_recovery_copy,
+    Configuration, ConfigurationStore, ErrorCode, Snapshot, SnapshotCandidateSource,
+    read_recovery_copy,
 };
 use std::{path::PathBuf, process::Command};
 
@@ -19,8 +20,18 @@ fn main() {
 
     let preparation = store.prepare_backup(generation).unwrap();
     store.create_backup(generation, &preparation.token).unwrap();
-    let edited = store.save(Some(generation), b"later edit").unwrap();
+    assert_eq!(store.load_if_changed(generation).unwrap(), None);
+    let edited = ConfigurationStore::open_existing(configuration.clone())
+        .unwrap()
+        .save(Some(generation), b"later edit")
+        .unwrap();
     assert_eq!(edited.payload, b"later edit");
+    assert_eq!(
+        store.load_if_changed(generation).unwrap(),
+        Some(Snapshot::Initialized(edited.clone()))
+    );
+    let stale_write = store.save(Some(generation), b"stale edit").unwrap_err();
+    assert_eq!(stale_write.code, ErrorCode::Conflict);
     assert_eq!(store.load().unwrap(), Snapshot::Initialized(edited));
 
     let checkpoints = store

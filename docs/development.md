@@ -50,9 +50,10 @@ directory for each run. The client leaves a `store` subdirectory there.
 cargo run -- /absolute/path/to/empty-fixture-directory
 ```
 
-The client saves opaque bytes, checkpoints them, makes a later edit and restores
-the checkpoint by ID. It reopens the store to verify the restored bytes in the
-default build.
+The client saves and checkpoints opaque bytes, then makes a later edit through
+a second store handle. The first handle detects the newer snapshot and rejects
+a save based on the old generation. The client restores the checkpoint by ID
+and reopens the store to verify the restored bytes in the default build.
 
 ### Maintainer evidence
 
