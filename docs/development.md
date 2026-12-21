@@ -47,9 +47,11 @@ mkdir storage-example
 cd storage-example
 ```
 
-Before initializing the binary project, save a `rust-toolchain.toml` with the
-Rust release pinned by the reviewed SDK revision. With rustup, this selects
-the same toolchain for project initialization and the client run.
+Install rustup and put its Cargo bin directory first on `PATH`. On Windows,
+follow the [Windows `Path` setup](RECOVERY.md#storage-upgrade). Before
+initializing the binary project, save a `rust-toolchain.toml` with the Rust
+release pinned by the reviewed SDK revision. This selects the same toolchain
+for project initialization and the client run.
 
 ```toml
 [toolchain]
@@ -58,6 +60,7 @@ profile = "minimal"
 ```
 
 ```sh
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 cargo init --edition 2024
 ```
 

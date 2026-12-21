@@ -298,15 +298,24 @@ opening the owned store with the same directory, owner and limit used by the
 host. A reviewed restore or checkpoint rebuild can also transition a legacy
 store to the native format.
 
-Install the standalone utility with rustup and a C toolchain for bundled
-SQLite. Use the same reviewed SDK revision as the host. Substitute its full
-commit SHA and the Rust release pinned by that revision's
+Install rustup and a C toolchain for bundled SQLite. Put rustup's Cargo bin
+directory first on `PATH` for the installation and usage examples. On macOS
+and Linux, set it in your shell.
+
+```sh
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+```
+
+On Windows, put `%USERPROFILE%\.cargo\bin` first in your terminal's `Path`,
+using the `bin` directory under `CARGO_HOME` if you set it.
+
+Use the same reviewed SDK revision as the host. Substitute its full commit
+SHA and the Rust release pinned by that revision's
 [`rust-toolchain.toml`](../rust-toolchain.toml).
 
 ```sh
 rustup toolchain install 1.100.1 --profile minimal --no-self-update
-cargo +1.100.1 install --locked --git https://github.com/naviapps/configuration-storage.git \
-  --rev '<FULL_PUBLISHED_COMMIT_SHA>' --features legacy-sqlite --bin configuration-storage-migrate
+cargo +1.100.1 install --locked --git https://github.com/naviapps/configuration-storage.git --rev '<FULL_PUBLISHED_COMMIT_SHA>' --features legacy-sqlite --bin configuration-storage-migrate
 ```
 
 Supply the absolute managed directory and the host's owner and payload limit
