@@ -306,34 +306,33 @@ and Linux, set it in your shell.
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 ```
 
-On Windows, put `%USERPROFILE%\.cargo\bin` first in your terminal's `Path`,
-using the `bin` directory under `CARGO_HOME` if you set it.
+In Windows PowerShell, this change applies to the current terminal session.
+
+```powershell
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+$cargoBin = Join-Path $cargoHome 'bin'
+$env:PATH = "$cargoBin$([IO.Path]::PathSeparator)$env:PATH"
+```
 
 Use the same reviewed SDK revision as the host. Substitute its full commit
 SHA and the Rust release pinned by that revision's
 [`rust-toolchain.toml`](../rust-toolchain.toml).
 
-```sh
+```text
 rustup toolchain install 1.100.1 --profile minimal --no-self-update
 cargo +1.100.1 install --locked --git https://github.com/naviapps/configuration-storage.git --rev '<FULL_PUBLISHED_COMMIT_SHA>' --features legacy-sqlite --bin configuration-storage-migrate
 ```
 
 Supply the absolute managed directory and the host's owner and payload limit
-in bytes. Run `configuration-storage-migrate --help` for the command syntax.
+in bytes. On Windows, substitute paths such as `C:\absolute\store` and
+`C:\absolute\backup\configuration.copy`. Run `configuration-storage-migrate
+--help` for the command syntax.
 
-```sh
-configuration-storage-migrate upgrade /absolute/store com.example.app 16777216
-configuration-storage-migrate list /absolute/store com.example.app 16777216
-configuration-storage-migrate list /absolute/store com.example.app 16777216 '<CURSOR>'
-configuration-storage-migrate export /absolute/store com.example.app 16777216 \
-  '<CANDIDATE_ID>' /absolute/backup/configuration.copy
-```
-
-On Windows, supply absolute paths such as `C:\absolute\store` for the store and
-export destination.
-
-```powershell
-configuration-storage-migrate list 'C:\absolute\store' com.example.app 16777216
+```text
+configuration-storage-migrate upgrade '/absolute/store' com.example.app 16777216
+configuration-storage-migrate list '/absolute/store' com.example.app 16777216
+configuration-storage-migrate list '/absolute/store' com.example.app 16777216 '<CURSOR>'
+configuration-storage-migrate export '/absolute/store' com.example.app 16777216 '<CANDIDATE_ID>' '/absolute/backup/configuration.copy'
 ```
 
 - `upgrade` verifies the selected legacy data before publication. It

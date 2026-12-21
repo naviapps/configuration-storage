@@ -47,11 +47,14 @@ mkdir storage-example
 cd storage-example
 ```
 
-Install rustup and put its Cargo bin directory first on `PATH`. On Windows,
-follow the [Windows `Path` setup](RECOVERY.md#storage-upgrade). Before
-initializing the binary project, save a `rust-toolchain.toml` with the Rust
-release pinned by the reviewed SDK revision. This selects the same toolchain
-for project initialization and the client run.
+Install rustup and a native linker for the Rust target. On Windows with the
+MSVC toolchain, install the Microsoft C++ Build Tools and Windows SDK. Put
+rustup's Cargo bin directory first on `PATH` using the
+[terminal setup for your platform](RECOVERY.md#storage-upgrade).
+
+Before initializing the binary project, save a `rust-toolchain.toml` with the
+Rust release pinned by the reviewed SDK revision. This selects the same
+toolchain for project initialization and the client run.
 
 ```toml
 [toolchain]
@@ -59,8 +62,9 @@ channel = "1.100.1"
 profile = "minimal"
 ```
 
-```sh
-export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+Initialize the client project in the same terminal.
+
+```text
 cargo init --edition 2024
 ```
 
@@ -73,6 +77,14 @@ directory for each run. The client leaves a `store` subdirectory there.
 
 ```sh
 cargo run -- /absolute/path/to/empty-fixture-directory
+```
+
+In Windows PowerShell, create and pass a fresh temporary directory.
+
+```powershell
+$fixtureDirectory = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $fixtureDirectory | Out-Null
+cargo run -- $fixtureDirectory
 ```
 
 The client saves and checkpoints opaque bytes, then makes a later edit through
