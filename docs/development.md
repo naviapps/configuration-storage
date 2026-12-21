@@ -23,7 +23,7 @@ storage crate is at the repository root, with source in `src/` and
 integration tests in `tests/`.
 
 Run `mise run check-quality` to check unused Rust dependencies and GitHub Actions
-workflows.
+workflows. The task installs its pinned lint tools when needed.
 
 The [SDK workflow](../.github/workflows/check.yml) runs Rust checks on macOS and
 Windows x64, and checks local Markdown links. Manual runs can
