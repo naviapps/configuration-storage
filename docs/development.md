@@ -29,6 +29,14 @@ The [SDK workflow](../.github/workflows/check.yml) runs Rust checks on macOS and
 Windows x64, and checks local Markdown links. Manual runs can
 select macOS, Windows or both.
 
+To verify that the newly built migration command exports the selected
+checkpoint's exact bytes, run the same export fixture used by the installed
+command check. This builds and runs the CLI from the local checkout.
+
+```sh
+cargo test --locked --offline --features legacy-sqlite --test migration_cli
+```
+
 ## Independent Rust client
 
 Create a binary project from a directory outside the SDK checkout and any
