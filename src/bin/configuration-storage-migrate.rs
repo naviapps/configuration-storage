@@ -13,15 +13,21 @@ use std::{
 
 const USAGE: &str = "\
 Usage: configuration-storage-migrate upgrade <STORE> <OWNER> <MAX_PAYLOAD_BYTES>
-       configuration-storage-migrate list <STORE> <OWNER> <MAX_PAYLOAD_BYTES> [CURSOR]
+       configuration-storage-migrate list <STORE> <OWNER> <MAX_PAYLOAD_BYTES> [--source <generation|backup>] [CURSOR]
        configuration-storage-migrate export <STORE> <OWNER> <MAX_PAYLOAD_BYTES> <CANDIDATE_ID> <NEW_COPY>
 
 Use absolute paths for STORE and NEW_COPY. MAX_PAYLOAD_BYTES must match the host's limit.";
 
 enum Command<'a> {
     Upgrade,
-    List(Option<&'a str>),
-    Export { id: &'a str, output: &'a Path },
+    List {
+        after: Option<&'a str>,
+        source: Option<SnapshotCandidateSource>,
+    },
+    Export {
+        id: &'a str,
+        output: &'a Path,
+    },
 }
 
 fn input_error(message: &str) -> io::Error {
@@ -44,8 +50,25 @@ fn run(args: &[OsString], mut stdout: impl Write) -> Result<(), Box<dyn Error>> 
     };
     let command = match (text(action)?, rest) {
         ("upgrade", []) => Command::Upgrade,
-        ("list", []) => Command::List(None),
-        ("list", [cursor]) => Command::List(Some(text(cursor)?)),
+        ("list", rest) => {
+            let (rest, source) = match rest {
+                [flag, value, rest @ ..] if flag == "--source" => (rest, Some(value)),
+                [rest @ .., flag, value] if flag == "--source" => (rest, Some(value)),
+                _ => (rest, None),
+            };
+            let source = match source {
+                Some(value) if value == "generation" => Some(SnapshotCandidateSource::Generation),
+                Some(value) if value == "backup" => Some(SnapshotCandidateSource::Backup),
+                Some(_) => return Err(input_error("--source must be generation or backup").into()),
+                None => None,
+            };
+            let after = match rest {
+                [] => None,
+                [cursor] if cursor != "--source" => Some(text(cursor)?),
+                _ => return Err(input_error(USAGE).into()),
+            };
+            Command::List { after, source }
+        }
         ("export", [id, output]) => Command::Export {
             id: text(id)?,
             output: Path::new(output),
@@ -62,8 +85,9 @@ fn run(args: &[OsString], mut stdout: impl Write) -> Result<(), Box<dyn Error>> 
     })?;
     match command {
         Command::Upgrade => store.migrate_legacy()?,
-        Command::List(after) => {
-            let page = store.list_snapshot_candidates(MAXIMUM_CANDIDATES_PER_PAGE, after, None)?;
+        Command::List { after, source } => {
+            let page =
+                store.list_snapshot_candidates(MAXIMUM_CANDIDATES_PER_PAGE, after, source)?;
             for reference in page.candidates {
                 let source = match reference.source {
                     SnapshotCandidateSource::Generation => "generation",

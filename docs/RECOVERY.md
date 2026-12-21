@@ -316,7 +316,8 @@ in bytes. On Windows, substitute paths such as `C:\absolute\store` and
 ```text
 configuration-storage-migrate upgrade '/absolute/store' com.example.app 16777216
 configuration-storage-migrate list '/absolute/store' com.example.app 16777216
-configuration-storage-migrate list '/absolute/store' com.example.app 16777216 '<CURSOR>'
+configuration-storage-migrate list '/absolute/store' com.example.app 16777216 --source backup
+configuration-storage-migrate list '/absolute/store' com.example.app 16777216 --source backup '<CURSOR>'
 configuration-storage-migrate export '/absolute/store' com.example.app 16777216 '<CANDIDATE_ID>' '/absolute/backup/configuration.copy'
 ```
 
@@ -327,8 +328,10 @@ configuration-storage-migrate export '/absolute/store' com.example.app 16777216 
   after interruption to finish the checkpoint upgrade. An unreadable or
   ambiguous legacy selection requires explicit recovery.
 - `list` prints tab-separated `candidate` rows with the opaque ID, source and
-  selection status (`true`, `false` or `unknown`). If a `next` row is present,
-  use its cursor as the final argument to inspect the next page.
+  selection status (`true`, `false` or `unknown`). It lists both catalogs by
+  default. Use `--source generation` or `--source backup` to list one catalog,
+  including when the other is unavailable. If a `next` row is present, pass its
+  cursor as the final argument with the same source option as the preceding page.
 - `export` verifies the chosen candidate and creates a portable recovery copy
   at a new absolute path outside the store. Its parent must exist. For an
   application-specific envelope, validate and encode the selected payload
