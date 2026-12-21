@@ -1,7 +1,10 @@
+use configuration_storage::{
+    Configuration, ConfigurationStore, SnapshotCandidateSource, read_recovery_copy,
+};
 use std::{
     env::{self, consts::EXE_SUFFIX},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -16,6 +19,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("Expected a distribution directory")?,
     );
     let target = arguments.next().ok_or("Expected a Rust target")?;
+    if !scratch.is_absolute() {
+        return Err("Expected an absolute distribution directory".into());
+    }
 
     let head = Command::new("git")
         .args(["rev-parse", "--verify", "HEAD^{commit}"])
@@ -33,13 +39,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir(&cargo_home)?;
     fs::create_dir(&fixture)?;
 
-    let cargo = || {
-        let mut command = Command::new("cargo");
-        command.env("CARGO_HOME", &cargo_home);
-        command
-    };
-
-    let status = cargo()
+    let status = Command::new("cargo")
+        .env("CARGO_HOME", &cargo_home)
         .args([
             "install", "--locked", "--git", REPOSITORY, "--rev", revision,
         ])
@@ -58,24 +59,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let executable = install
         .join("bin")
         .join(format!("{MIGRATION_COMMAND}{EXE_SUFFIX}"));
-    let status = cargo()
-        .args([
-            "run",
-            "--locked",
-            "--offline",
-            "--example",
-            "standalone-storage",
-        ])
-        .arg("--target")
-        .arg(&target)
-        .arg("--target-dir")
-        .arg(&build)
-        .arg("--")
-        .arg(fixture)
-        .arg(executable)
+    verify_export(&fixture, &executable)
+}
+
+fn verify_export(fixture: &Path, executable: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let configuration = Configuration {
+        directory: fixture.join("store"),
+        owner: "com.example.storage.migration-install".into(),
+        maximum_payload_bytes: 4096,
+    };
+    let store = ConfigurationStore::open(configuration.clone())?;
+    let payload = [0, 0xff, 0x80, 0];
+    let saved = store.save(None, &payload)?;
+    let generation = saved.generation.as_str();
+    let preparation = store.prepare_backup(generation)?;
+    store.create_backup(generation, &preparation.token)?;
+    store.save(Some(generation), b"active configuration")?;
+    let checkpoints =
+        store.list_snapshot_candidates(16, None, Some(SnapshotCandidateSource::Backup))?;
+    let [checkpoint] = checkpoints.candidates.as_slice() else {
+        return Err("Expected one checkpoint to export".into());
+    };
+    drop(store);
+
+    let destination = fixture.join("checkpoint.recovery");
+    let status = Command::new(executable)
+        .arg("export")
+        .arg(&configuration.directory)
+        .arg(&configuration.owner)
+        .arg(configuration.maximum_payload_bytes.to_string())
+        .arg(&checkpoint.id)
+        .arg(&destination)
         .status()?;
     if !status.success() {
-        return Err(format!("Could not verify the installed migration command ({status})").into());
+        return Err(format!("Installed migration command failed ({status})").into());
     }
+    let exported = read_recovery_copy(&destination, configuration.maximum_payload_bytes)?;
+    if exported.payload != payload {
+        return Err("Installed migration command exported different checkpoint bytes".into());
+    }
+    println!("Installed configuration-storage-migrate exported the opaque checkpoint.");
     Ok(())
 }

@@ -88,9 +88,10 @@ and hosted distribution plans. Run `mise run check-distribution` for the
 independent Git client on both platforms, unused dependencies and workflow
 checks on macOS, and locked workspace tests with `legacy-sqlite` on Windows x64.
 On both platforms, the plan installs `configuration-storage-migrate` from the
-exact published Git revision in a fresh Cargo home and verifies a checkpoint
-export against the standalone fixture's payload. Run the full plan at a
-published commit.
+exact published Git revision in a fresh Cargo home. The install check uses the
+default SDK to create a checkpoint and a newer active snapshot, then verifies
+that the CLI exports the checkpoint's exact opaque bytes. Run the full plan
+at a published commit.
 Use the SDK workflow for Rust formatting and the other source checks at the
 same commit.
 
