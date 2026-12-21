@@ -1,8 +1,11 @@
-use configuration_storage::{Configuration, ConfigurationStore, Snapshot, SnapshotCandidateSource};
-use std::path::PathBuf;
+use configuration_storage::{
+    Configuration, ConfigurationStore, Snapshot, SnapshotCandidateSource, read_recovery_copy,
+};
+use std::{path::PathBuf, process::Command};
 
 fn main() {
-    let owned = PathBuf::from(std::env::args_os().nth(1).expect("owned fixture directory"));
+    let mut arguments = std::env::args_os().skip(1);
+    let owned = PathBuf::from(arguments.next().expect("owned fixture directory"));
     assert!(owned.is_absolute());
     let configuration = Configuration {
         directory: owned.join("store"),
@@ -37,4 +40,27 @@ fn main() {
     assert_eq!(restored.payload, payload);
     assert_eq!(reopened.load().unwrap(), Snapshot::Initialized(restored));
     println!("Standalone ConfigurationStorage client restored and reopened an opaque checkpoint.");
+
+    if let Some(executable) = arguments.next().map(PathBuf::from) {
+        assert!(executable.is_absolute());
+        let configuration = reopened.configuration();
+        let destination = owned.join("checkpoint.recovery");
+        let status = Command::new(executable)
+            .arg("export")
+            .arg(&configuration.directory)
+            .arg(&configuration.owner)
+            .arg(configuration.maximum_payload_bytes.to_string())
+            .arg(&checkpoint.id)
+            .arg(&destination)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "Installed migration command failed: {status}"
+        );
+        let exported =
+            read_recovery_copy(&destination, configuration.maximum_payload_bytes).unwrap();
+        assert_eq!(exported.payload, payload);
+        println!("Installed configuration-storage-migrate exported the opaque checkpoint.");
+    }
 }

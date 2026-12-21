@@ -14,6 +14,10 @@ legacy-sqlite = ["dep:rusqlite"]
 name = "configuration-storage-migrate"
 required-features = ["legacy-sqlite"]
 
+[[example]]
+name = "standalone-storage"
+path = "fixtures/consumers/rust/src/main.rs"
+
 [dependencies]
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"], optional = true }
 serde = { version = "1", features = ["derive"] }

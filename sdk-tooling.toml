@@ -9,6 +9,7 @@ rust_packages = ["configuration-storage"]
 commands = [
   ["mise", "run", "check-quality"],
   ["sdk-tooling", "rust-consumers"],
+  ["mise", "run", "_check-migration-install", "--", "{temp}"],
 ]
 
 [distribution.windows]

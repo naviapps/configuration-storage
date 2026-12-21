@@ -86,6 +86,9 @@ need ARM64-hosted MSVC and x64 emulation.
 and hosted distribution plans. Run `mise run check-distribution` for the
 independent Git client on both platforms, unused dependencies and workflow
 checks on macOS, and locked workspace tests with `legacy-sqlite` on Windows x64.
+On macOS, it also installs `configuration-storage-migrate` from the exact
+published Git revision in a fresh Cargo home and verifies a checkpoint export
+against the standalone fixture's payload. Run the full plan at a published commit.
 Use the SDK workflow for Rust formatting and the other source checks at the
 same commit.
 
