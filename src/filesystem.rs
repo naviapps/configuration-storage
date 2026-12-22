@@ -409,13 +409,23 @@ pub(crate) fn read_selector<T>(
     let id = selector_id(&bytes).ok_or_else(|| Failure::new(ErrorCode::InvalidStoredData))?;
     Ok(Some(project(id)))
 }
-pub(crate) fn lock(root: &Path) -> Result<File, Failure> {
+pub(crate) struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // Release the lock even if a concurrent process spawn still holds an
+        // inherited descriptor until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock(root: &Path) -> Result<StoreLock, Failure> {
     open_lock(root, true)
 }
-pub(crate) fn existing_lock(root: &Path) -> Result<File, Failure> {
+pub(crate) fn existing_lock(root: &Path) -> Result<StoreLock, Failure> {
     open_lock(root, false)
 }
-fn open_lock(root: &Path, create: bool) -> Result<File, Failure> {
+fn open_lock(root: &Path, create: bool) -> Result<StoreLock, Failure> {
     let path = root.join("store.lock");
     let existed = exists(&path)?;
     if existed {
@@ -458,7 +468,7 @@ fn open_lock(root: &Path, create: bool) -> Result<File, Failure> {
         std::fs::TryLockError::WouldBlock => Failure::new(ErrorCode::Busy),
         std::fs::TryLockError::Error(_) => Failure::new(ErrorCode::IoFailure),
     })?;
-    Ok(file)
+    Ok(StoreLock(file))
 }
 pub(crate) fn staged_file(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, Failure> {
     let parent = path
@@ -927,4 +937,31 @@ fn hash_file_bounded(
     let digest = digest.finalize().into();
     state.update(digest);
     Ok(Some(HashedFile { prefix, digest }))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn releasing_store_lock_does_not_wait_for_a_duplicated_descriptor() {
+    let directory = tempfile::tempdir().unwrap();
+    let lease = lock(directory.path()).unwrap();
+    let inherited = lease.0.try_clone().unwrap();
+    assert!(matches!(
+        existing_lock(directory.path()),
+        Err(Failure {
+            code: ErrorCode::Busy,
+            ..
+        })
+    ));
+
+    drop(lease);
+    let next = existing_lock(directory.path()).unwrap();
+    drop(inherited);
+    assert!(matches!(
+        existing_lock(directory.path()),
+        Err(Failure {
+            code: ErrorCode::Busy,
+            ..
+        })
+    ));
+    drop(next);
 }

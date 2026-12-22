@@ -202,14 +202,14 @@ impl ConfigurationStore {
     pub(crate) fn root(&self) -> &Path {
         &self.configuration.directory
     }
-    pub(crate) fn lock(&self) -> Result<(fs::File, Layout), Failure> {
+    pub(crate) fn lock(&self) -> Result<(filesystem::StoreLock, Layout), Failure> {
         self.layout()?;
         #[cfg(test)]
         tests::phase(tests::Phase::BeforeOwnedLock);
         let lease = filesystem::existing_lock(self.root())?;
         Ok((lease, self.layout()?))
     }
-    fn lock_primary(&self) -> Result<(fs::File, Layout, Option<PathBuf>), Failure> {
+    fn lock_primary(&self) -> Result<(filesystem::StoreLock, Layout, Option<PathBuf>), Failure> {
         let (lease, layout) = self.lock()?;
         let path = self.selected(layout)?;
         Ok((lease, layout, path))
