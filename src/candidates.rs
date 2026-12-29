@@ -72,38 +72,27 @@ impl ConfigurationStore {
         source: SnapshotCandidateSource,
         layout: Layout,
     ) -> Option<String> {
-        self.read_candidate_selection(source, layout).ok().flatten()
-    }
-
-    /// Only used for candidate metadata, never to authorize a write or restore.
-    fn read_candidate_selection(
-        &self,
-        source: SnapshotCandidateSource,
-        store_layout: Layout,
-    ) -> Result<Option<String>, Failure> {
         let layout = match source {
-            SnapshotCandidateSource::Generation => store_layout,
+            SnapshotCandidateSource::Generation => layout,
             SnapshotCandidateSource::Backup => {
-                filesystem::backup_layout(self.root(), None, store_layout)?
+                filesystem::backup_layout(self.root(), None, layout).ok()?
             }
         };
         let marker = self.root().join(source.selector(layout));
-        let selected = filesystem::read_selector(&marker, |stem| source.id(layout, stem))?;
-        if selected.is_none()
-            && layout == Layout::Legacy
-            && source == SnapshotCandidateSource::Backup
+        let selected = filesystem::read_selector(&marker, |stem| source.id(layout, stem)).ok()?;
+        if selected.is_some()
+            || layout != Layout::Legacy
+            || source != SnapshotCandidateSource::Backup
         {
-            let directory = self.root().join(source.directory(layout));
-            if filesystem::exists(&directory)? {
-                filesystem::existing_directory(&directory)?;
-                if filesystem::exists(&directory.join(LEGACY_BACKUP_FILE))?
-                    && filesystem::legacy_backup_only(&directory)?
-                {
-                    return Ok(Some(source.id(layout, LEGACY_BACKUP_STEM)));
-                }
-            }
+            return selected;
         }
-        Ok(selected)
+
+        // Legacy stores could have a single fixed backup without a selector.
+        let directory = self.root().join(source.directory(layout));
+        filesystem::existing_directory(&directory).ok()?;
+        (filesystem::exists(&directory.join(LEGACY_BACKUP_FILE)).ok()?
+            && filesystem::legacy_backup_only(&directory).ok()?)
+        .then(|| source.id(layout, LEGACY_BACKUP_STEM))
     }
 
     /// Lists unverified references, not per-save history or restore authorization.
@@ -125,14 +114,15 @@ impl ConfigurationStore {
         source: Option<SnapshotCandidateSource>,
         include_selection: bool,
     ) -> Result<SnapshotCandidatePage, Failure> {
-        if !(1..=MAXIMUM_CANDIDATES_PER_PAGE).contains(&limit)
-            || after.is_some_and(|value| {
-                parse_id(value).is_none_or(|(_, cursor_source, _)| {
-                    source.is_some_and(|requested| requested != cursor_source)
-                })
-            })
-        {
+        if !(1..=MAXIMUM_CANDIDATES_PER_PAGE).contains(&limit) {
             return Err(Failure::new(ErrorCode::InvalidConfiguration));
+        }
+        if let Some(cursor) = after {
+            let (_, cursor_source, _) =
+                parse_id(cursor).ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
+            if source.is_some_and(|requested| requested != cursor_source) {
+                return Err(Failure::new(ErrorCode::InvalidConfiguration));
+            }
         }
         let (_lease, layout) = self.lock()?;
         let layouts: &[Layout] = match layout {
@@ -140,14 +130,12 @@ impl ConfigurationStore {
             Layout::Native => &[Layout::Legacy, Layout::Native],
         };
         let mut ids = BTreeMap::<String, _>::new();
-        let all_sources = [
-            SnapshotCandidateSource::Generation,
-            SnapshotCandidateSource::Backup,
-        ];
-        let sources = if source.is_some() {
-            source.as_slice()
-        } else {
-            &all_sources
+        let sources = match &source {
+            Some(requested) => std::slice::from_ref(requested),
+            None => &[
+                SnapshotCandidateSource::Generation,
+                SnapshotCandidateSource::Backup,
+            ],
         };
         for &file_layout in layouts {
             for &source in sources {

@@ -4,12 +4,18 @@ Store opaque configuration bytes in Rust with atomic saves, generation checks an
 verified recovery. The application owns encoding, schema validation, editing,
 save scheduling and recovery decisions.
 
-- [Install the Rust crate](#rust-dependency).
-- [Verify the installation with an independent Rust client](docs/development.md#independent-rust-client).
-- [Open a store](#open-a-store) and [save an edit](#explicit-writes).
-- [Back up, recover or upgrade a store](docs/RECOVERY.md). The guide includes the
-  `configuration-storage-migrate` command.
-- [Develop and verify the SDK](docs/development.md).
+## Try it locally
+
+Run the [example](examples/standalone-storage.rs) from the SDK checkout.
+It creates a temporary store, saves bytes, rejects a stale edit, restores a
+backup and reopens the store.
+
+```sh
+cargo run --locked --example standalone-storage
+```
+
+Use the [Rust toolchain setup](#rust-toolchain) if needed. To test the SDK in a
+new project, follow the [independent client guide](docs/development.md#independent-rust-client).
 
 ## Rust dependency
 
@@ -21,9 +27,7 @@ commit SHA of the reviewed, published SDK revision.
 configuration-storage = { git = "https://github.com/naviapps/configuration-storage.git", rev = "<FULL_PUBLISHED_COMMIT_SHA>" }
 ```
 
-Once version 0.1.0 is published, use `configuration-storage = "0.1"` to depend
-on the registry release. The [package manifest](Cargo.toml) declares the
-minimum supported Rust version (1.99.1).
+See the [package manifest](Cargo.toml) for the minimum supported Rust version.
 
 The default build operates on the current native store format. Add
 `features = ["legacy-sqlite"]` to that dependency to inspect and migrate legacy
@@ -31,110 +35,83 @@ SQLite stores and checkpoints. The feature builds bundled SQLite and requires a
 C toolchain for the target. See [storage upgrade](docs/RECOVERY.md#storage-upgrade)
 for the Rust and command-line migration paths.
 
-## Rust toolchain
-
-Install rustup and a native linker for your target. On Windows with the MSVC
-toolchain, install the Microsoft C++ Build Tools and Windows SDK. Put rustup's
-Cargo bin directory first on `PATH` in the terminal you use for the examples.
-
-Use this command on macOS or Linux.
-
-```sh
-export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-```
-
-Use these commands in Windows PowerShell.
-
-```powershell
-$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-$cargoBin = Join-Path $cargoHome 'bin'
-$env:PATH = "$cargoBin$([IO.Path]::PathSeparator)$env:PATH"
-```
-
 ## Open a store
 
-```rust
-use configuration_storage::{Configuration, ConfigurationStore};
+Keep the generation of the bytes the user edits. Pass it back on save to
+detect another writer's changes. This example uses a single byte as an
+application setting. Only an uninitialized store starts with the default.
 
-let store = ConfigurationStore::open(Configuration {
-    directory: storage_directory,
-    owner: "com.example.app".into(),
-    maximum_payload_bytes: 16 * 1024 * 1024,
-})?;
+```rust
+use configuration_storage::{Configuration, ConfigurationStore, Snapshot};
+use std::path::PathBuf;
+
+fn toggle(directory: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let store = ConfigurationStore::open(Configuration {
+        directory,
+        owner: "com.example.app".into(),
+        maximum_payload_bytes: 4096,
+    })?;
+    let (generation, enabled) = match store.load()? {
+        Snapshot::Uninitialized => (None, false),
+        Snapshot::Initialized(snapshot) => {
+            let enabled = match snapshot.payload.as_slice() {
+                [0] => false,
+                [1] => true,
+                _ => return Err("invalid setting".into()),
+            };
+            (Some(snapshot.generation), enabled)
+        }
+    };
+    store.save(generation.as_deref(), &[u8::from(!enabled)])?;
+    Ok(())
+}
 ```
 
-Use an absolute directory path without parent components or embedded NUL bytes.
-Use a stable owner ID of 1 through 1,024 bytes containing ASCII letters, digits
-or `.`, `_` and `-`. Set a payload limit of 1 through
-`MAXIMUM_PAYLOAD_BYTES` (64 MiB). Parent aliases are resolved on open and
-`store.configuration()` returns the effective configuration, including the
-resolved directory. The managed root and its files reject symbolic links.
+Choose an absolute directory without `..` or NUL bytes. The store resolves
+parent aliases and rejects symbolic links at the managed root and its files.
+`store.configuration()` returns the resolved directory. Use a stable owner ID
+of 1 to 1,024 ASCII letters, digits, dots, underscores or hyphens. Set the
+payload limit between 1 byte and `MAXIMUM_PAYLOAD_BYTES` (64 MiB).
 
-`open` opens a matching store or claims an empty root. Use
-`ConfigurationStore::open_existing` for tools that should require an existing
-owned store. It checks ownership and locking without creating directories,
-the owner marker or the lock. `StoreMissing` means that the root was absent
-during existing-only admission. A missing or foreign owner reports
-`OwnerMismatch`. Later operations require the existing lock, recheck
-ownership and verify the relevant snapshot data.
+`open` claims an empty directory or opens a matching store. For tools that
+must leave absent stores alone, use `ConfigurationStore::open_existing`. It
+requires the root, matching owner marker and lock. An absent root returns
+`StoreMissing`. A missing or foreign marker returns `OwnerMismatch`.
 
 ## Explicit writes
 
-Keep the generation of the exact snapshot the user edits. Validate stored bytes
-with the application's decoder before producing a draft, and validate defaults
-before the first save. The example uses application-supplied defaults and
-validation/editing functions.
+Use `None` only for the first save. Even an empty payload counts as initialized.
+Validate defaults and stored bytes before editing. On a load error, preserve
+the store and follow [backup and recovery](docs/RECOVERY.md).
 
-```rust
-use configuration_storage::Snapshot;
+Keep the generation returned by a successful save. Saving identical bytes
+leaves it unchanged. If you get `Conflict`, keep the draft and reconcile it
+with the newly loaded state. A background read never advances a draft's baseline.
+`load_if_changed(&known_generation)` returns `None` for a verified match or the
+verified snapshot from that read, including `Some(Snapshot::Uninitialized)`.
 
-let editing_base = match store.load()? {
-    Snapshot::Initialized(snapshot) => {
-        validate_payload(&snapshot.payload)?;
-        snapshot
-    }
-    Snapshot::Uninitialized => {
-        validate_payload(initial_payload)?;
-        store.save(None, initial_payload)?
-    }
-};
-let encoded_draft = edit_and_encode(&editing_base.payload)?;
-let saved = store.save(Some(&editing_base.generation), &encoded_draft)?;
-```
+Use `save_generation` to get just the committed generation. With
+`save_generation_checked`, the final precondition runs under the store lease before
+writing. Its error must implement `From<configuration_storage::Failure>`.
+Do not reenter the store from this check. Concurrent calls can return `Busy`.
 
-An empty payload still yields `Initialized`. Use `None` as the expected
-generation only for the first save. If `load` reports a missing selection,
-corruption, a foreign owner or an unsupported format, preserve the data and
-follow [backup and recovery](docs/RECOVERY.md). Initialization also checks for
-retained data and competing first writes before publishing.
+Cancel before dispatch when possible. Always collect the result of a dispatched
+write because it may commit after cancellation.
 
-A stale editing generation reports `Conflict`. Preserve the draft and resolve
-the conflict against the newly loaded state before trying another save. A
-background `load` or `load_if_changed` does not update the generation associated
-with an existing draft. `load_if_changed(&known_generation)` returns `None` only
-after verifying a match. A changed state returns the verified snapshot from the
-same read, including `Some(Snapshot::Uninitialized)` for an uninitialized store.
-Saving identical bytes against the current generation keeps that generation.
+## Recovery and development
 
-Use the returned generation as the new editing baseline after a successful save.
-When the application already owns the encoded draft, use `save_generation` to
-return only the committed generation. Use `save_generation_checked` if the
-application needs to recheck a precondition while the store lease is held.
+See [backup and recovery](docs/RECOVERY.md) for checkpoints, restore and the
+`configuration-storage-migrate` command. The [development guide](docs/development.md)
+covers source checks and packaging.
 
-```rust
-let generation = store.save_generation_checked(
-    Some(&editing_base.generation),
-    &encoded_draft,
-    check_edit_session,
-)?;
-```
+## Rust toolchain
 
-The check runs before writing and returns the application's error on rejection.
-Its error type must implement `From<configuration_storage::Failure>`. Avoid
-reentering this store from the check. The lease coordinates clients using this
-store. Concurrent operations can return `Busy`. The host can cancel before
-dispatching a synchronous call and must keep the result of every dispatched
-write, including a commit that succeeds after cancellation was requested.
+Install [rustup](https://rust-lang.org/tools/install/) and a native linker.
+On Windows, follow the [MSVC setup guide](https://rust-lang.github.io/rustup/installation/windows-msvc.html)
+for the C++ Build Tools and Windows SDK. Use `rustup show active-toolchain` in the
+checkout to verify the [pin](rust-toolchain.toml). If another tool manager supplies
+Cargo, put the rustup bin directory first on `PATH` (`$CARGO_HOME/bin`, or
+`.cargo/bin` under your home directory by default).
 
 ## License
 
