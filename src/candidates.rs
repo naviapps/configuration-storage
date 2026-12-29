@@ -201,18 +201,20 @@ impl ConfigurationStore {
         let mut backups = None;
         let mut candidates = Vec::with_capacity(ids.len());
         for (id, source) in ids {
-            let selection = match source {
-                SnapshotCandidateSource::Generation => &mut generations,
-                SnapshotCandidateSource::Backup => &mut backups,
-            };
-            if include_selection && selection.is_none() {
-                *selection = Some(self.candidate_selection(source, layout));
-            }
-            candidates.push(SnapshotCandidateReference {
-                is_selected: selection
+            let is_selected = if include_selection {
+                let cache = match source {
+                    SnapshotCandidateSource::Generation => &mut generations,
+                    SnapshotCandidateSource::Backup => &mut backups,
+                };
+                cache
+                    .get_or_insert_with(|| self.candidate_selection(source, layout))
                     .as_ref()
-                    .and_then(Option::as_ref)
-                    .map(|selected| selected == &id),
+                    .map(|selected| selected == &id)
+            } else {
+                None
+            };
+            candidates.push(SnapshotCandidateReference {
+                is_selected,
                 id,
                 source,
             });
