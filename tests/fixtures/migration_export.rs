@@ -1,4 +1,4 @@
-#[path = "../../../tests/fixtures/legacy.rs"]
+#[path = "legacy.rs"]
 mod legacy;
 
 use configuration_storage::read_recovery_copy;

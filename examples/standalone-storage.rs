@@ -1,13 +1,11 @@
 use configuration_storage::{
     Configuration, ConfigurationStore, ErrorCode, Snapshot, SnapshotCandidateSource,
 };
-use std::path::PathBuf;
 
 fn main() {
-    let owned = PathBuf::from(std::env::args_os().nth(1).expect("owned fixture directory"));
-    assert!(owned.is_absolute());
+    let owned = tempfile::tempdir().unwrap();
     let configuration = Configuration {
-        directory: owned.join("store"),
+        directory: owned.path().join("store"),
         owner: "com.example.standalone.storage".into(),
         maximum_payload_bytes: 4096,
     };

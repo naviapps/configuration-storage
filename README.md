@@ -5,7 +5,7 @@ verified recovery. The application owns encoding, schema validation, editing,
 save scheduling and recovery decisions.
 
 - [Install the Rust crate](#rust-dependency).
-- [Verify the installation with a standalone Rust client](docs/development.md#independent-rust-client).
+- [Verify the installation with an independent Rust client](docs/development.md#independent-rust-client).
 - [Open a store](#open-a-store) and [save an edit](#explicit-writes).
 - [Back up, recover or upgrade a store](docs/RECOVERY.md). The guide includes the
   `configuration-storage-migrate` command.
@@ -13,13 +13,17 @@ save scheduling and recovery decisions.
 
 ## Rust dependency
 
-Pin the crate to a reviewed revision. Substitute its full published commit SHA.
-The [package manifest](Cargo.toml) declares the minimum Rust version.
+Before the first crates.io release, use a Git dependency pinned to the full
+commit SHA of the reviewed, published SDK revision.
 
 ```toml
 [dependencies]
 configuration-storage = { git = "https://github.com/naviapps/configuration-storage.git", rev = "<FULL_PUBLISHED_COMMIT_SHA>" }
 ```
+
+Once version 0.1.0 is published, use `configuration-storage = "0.1"` to depend
+on the registry release. The [package manifest](Cargo.toml) declares the
+minimum supported Rust version (1.99.1).
 
 The default build operates on the current native store format. Add
 `features = ["legacy-sqlite"]` to that dependency to inspect and migrate legacy

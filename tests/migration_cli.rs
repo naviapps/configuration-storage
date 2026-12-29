@@ -1,16 +1,49 @@
 #![cfg(feature = "legacy-sqlite")]
 
-#[path = "../fixtures/consumers/rust/migration_export.rs"]
+#[path = "fixtures/migration_export.rs"]
 mod migration_export;
 
 use configuration_storage::{Configuration, ConfigurationStore, SnapshotCandidateSource};
-use std::{fs, path::Path, process::Command};
+use std::{env::consts::EXE_SUFFIX, fs, path::Path, process::Command};
 
 #[test]
 fn upgrades_and_exports_selected_snapshots() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = tempfile::tempdir()?;
     let executable = Path::new(env!("CARGO_BIN_EXE_configuration-storage-migrate"));
     migration_export::verify_migration(fixture.path(), executable)
+}
+
+#[test]
+#[ignore = "Installs the release binary with Cargo"]
+fn installed_command_upgrades_and_exports_selected_snapshots()
+-> Result<(), Box<dyn std::error::Error>> {
+    const MIGRATION_COMMAND: &str = "configuration-storage-migrate";
+
+    let scratch = tempfile::tempdir()?;
+    let fixture = scratch.path().join("fixture");
+    let install = scratch.path().join("install");
+    fs::create_dir(&fixture)?;
+
+    let status = Command::new(env!("CARGO"))
+        .args([
+            "install",
+            "--locked",
+            "--offline",
+            "--path",
+            env!("CARGO_MANIFEST_DIR"),
+        ])
+        .args(["--features", "legacy-sqlite", "--bin", MIGRATION_COMMAND])
+        .arg("--root")
+        .arg(&install)
+        .status()?;
+    if !status.success() {
+        return Err(format!("Could not install the migration command ({status})").into());
+    }
+
+    let executable = install
+        .join("bin")
+        .join(format!("{MIGRATION_COMMAND}{EXE_SUFFIX}"));
+    migration_export::verify_migration(&fixture, &executable)
 }
 
 #[test]

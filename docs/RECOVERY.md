@@ -299,14 +299,21 @@ host. A reviewed restore or checkpoint rebuild can also transition a legacy
 store to the native format.
 
 Follow the [Rust toolchain setup](../README.md#rust-toolchain) and install a C
-compiler for bundled SQLite. Use the same reviewed SDK revision as the host.
-Replace `SDK_RUST_VERSION` with the `channel` in that revision's
-[`rust-toolchain.toml`](../rust-toolchain.toml) and substitute its full commit SHA.
+compiler for bundled SQLite. Until the first crates.io release, install from
+the same published Git revision used by the host. Substitute its full commit SHA.
 
-```text
-rustup toolchain install SDK_RUST_VERSION --profile minimal --no-self-update
-cargo +SDK_RUST_VERSION install --locked --git https://github.com/naviapps/configuration-storage.git --rev '<FULL_PUBLISHED_COMMIT_SHA>' --features legacy-sqlite --bin configuration-storage-migrate
+```sh
+cargo install --locked --git https://github.com/naviapps/configuration-storage.git --rev '<FULL_PUBLISHED_COMMIT_SHA>' --features legacy-sqlite --bin configuration-storage-migrate
 ```
+
+Once version 0.1.0 is published, install the matching registry release:
+
+```sh
+cargo install --locked configuration-storage --version '=0.1.0' --features legacy-sqlite --bin configuration-storage-migrate
+```
+
+For local development, use `cargo install --locked --path . --features legacy-sqlite`
+from the matching SDK checkout.
 
 Supply the absolute managed directory and the host's owner and payload limit
 in bytes. On Windows, substitute paths such as `C:\absolute\store` and

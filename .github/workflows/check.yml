@@ -11,15 +11,145 @@ on:
         type: choice
         default: all
         options: [all, macos, windows]
+      operation:
+        description: Verification to run
+        type: choice
+        default: source
+        options: [source, distribution]
 permissions:
   contents: read
 concurrency:
-  group: sdk-${{ github.event_name == 'push' && github.run_id || github.ref }}-${{ inputs.platform || 'all' }}
+  group: sdk-${{ github.event_name == 'push' && github.run_id || github.ref }}-${{ inputs.platform || 'all' }}-${{ inputs.operation || 'source' }}
   cancel-in-progress: true
 jobs:
-  check:
-    uses: naviapps/rust-sdk-tooling/.github/workflows/check-sdk.yml@dc75b785fa6023b13e5418a8ce496175042c0630
-    with:
-      platform: ${{ inputs.platform || 'all' }}
-      macos-rust-only: true
-      macos-fetch-host-only: true
+  docs:
+    name: Markdown links
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          args: "--offline --include-fragments --no-progress './*.md' './docs/**/*.md'"
+          failIfEmpty: false
+
+  quality:
+    name: Linux (minimum Rust) and quality checks
+    if: github.event_name != 'workflow_dispatch' || (inputs.platform == 'all' && inputs.operation != 'distribution')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+      MISE_DISABLE_TOOLS: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install mise
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: "2026.12.14"
+          install: false
+          cache: false
+          add_shims_to_path: false
+          persist_github_token: true
+      - name: Install declared minimum Rust
+        run: |
+          msrv=$(awk -F '"' '/^rust-version[[:space:]]*=/ {print $2}' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
+      - name: Check SDK quality
+        run: mise run check-quality
+      - name: Fetch portable Rust dependencies
+        run: cargo fetch --locked --target host-tuple
+      - name: Test portable Rust workspace
+        run: cargo test --quiet --workspace --locked --offline
+      - name: Test legacy SQLite support
+        run: cargo test --quiet --workspace --features legacy-sqlite --locked --offline
+
+  macos:
+    name: macOS 27
+    if: inputs.platform != 'windows'
+    runs-on: xcode-27
+    timeout-minutes: 65
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check selected macOS toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+      - name: Install pinned Rust
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: "2026.12.14"
+          install_args: rust
+          cache: true
+          cache_save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          cache_key: "{{default}}-27-${{ env.DEVELOPER_DIR }}-${{ hashFiles('rust-toolchain.toml') }}"
+          add_shims_to_path: false
+          persist_github_token: true
+      - name: Fetch Rust dependencies
+        if: inputs.operation != 'distribution'
+        run: mise exec -- cargo fetch --locked --target host-tuple
+      - name: Check SDK source
+        if: inputs.operation != 'distribution'
+        run: mise run check-source
+      - name: Fetch locked distribution dependencies
+        if: inputs.operation == 'distribution'
+        run: mise exec -- cargo fetch --locked
+      - name: Check Cargo packages
+        if: inputs.operation == 'distribution'
+        run: mise run check-package
+
+  windows:
+    name: Test Rust
+    if: inputs.platform != 'macos'
+    runs-on: windows-2025
+    timeout-minutes: ${{ inputs.operation == 'distribution' && 65 || 30 }}
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      GIT_TERMINAL_PROMPT: "0"
+      MISE_DISABLE_TOOLS: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        shell: pwsh
+        run: rustup install --no-self-update
+      - name: Fetch Rust dependencies
+        if: inputs.operation != 'distribution'
+        shell: pwsh
+        run: cargo fetch --locked --target $env:CARGO_BUILD_TARGET
+      - name: Test x64 Rust workspace
+        if: inputs.operation != 'distribution'
+        shell: pwsh
+        run: cargo test --quiet --workspace --locked --offline --target $env:CARGO_BUILD_TARGET
+      - name: Test legacy SQLite support
+        if: inputs.operation != 'distribution'
+        shell: pwsh
+        run: cargo test --quiet --workspace --features legacy-sqlite --locked --offline --target $env:CARGO_BUILD_TARGET
+      - name: Install mise
+        if: inputs.operation == 'distribution'
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: "2026.12.14"
+          install: false
+          cache: false
+          add_shims_to_path: false
+      - name: Fetch locked distribution dependencies
+        if: inputs.operation == 'distribution'
+        shell: pwsh
+        run: cargo fetch --locked
+      - name: Check Cargo packages
+        if: inputs.operation == 'distribution'
+        shell: pwsh
+        run: mise run check-package

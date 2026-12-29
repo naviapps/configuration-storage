@@ -5,23 +5,15 @@ min_version = "2026.10.15"
 activate_aggressive = true
 idiomatic_version_file_enable_tools = ["rust"]
 
-[tasks.sdk-tooling]
-vars.sdk_tooling_tool = """
-{%- set revision = read_toml(path='sdk-tooling.toml')['tooling']['revision'] -%}
-{%- if revision is matching(pat='^[0-9a-f]{40}$') -%}
-cargo:https://github.com/naviapps/rust-sdk-tooling[crate=sdk-tooling,bin=sdk-tooling,locked=true]@rev:{{ revision }}
-{%- else -%}
-{{ throw(message='Declare a full lowercase Rust SDK Tooling SHA in sdk-tooling.toml') }}
-{%- endif -%}
-"""
-run = [
-  'mise install "{{ vars.sdk_tooling_tool }}"',
-  'mise exec "{{ vars.sdk_tooling_tool }}" -- sdk-tooling',
-]
+[vars]
+dprint_version = "0.67.2"
+
+[tasks.check]
+description = "Run source and quality checks"
+depends = ["check-source", "check-quality"]
 
 [tasks.check-source]
 description = "Check Rust formatting, lint and tests"
-alias = "check"
 run = [
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
@@ -31,16 +23,32 @@ run = [
 ]
 
 [tasks.check-quality]
-description = "Check unused Rust dependencies and GitHub Actions workflows"
+description = "Check document and config formatting, unused Rust dependencies and workflow correctness"
 run = [
-  "cargo-machete .",
+  "dprint check --config .dprint.json --config-discovery=false",
+  "cargo-machete",
   "arbitre --profile=correctness --no-online --shellcheck= --pyflakes=",
 ]
 
 [tasks.check-quality.tools]
 arbitre = "3.1.0"
+dprint = "{{ vars.dprint_version }}"
 "github:bnjbvr/cargo-machete" = { version = "0.10.1", platforms.windows-arm64.asset_pattern = "*-x86_64-pc-windows-msvc.tar.gz" }
 
-[tasks.check-distribution]
-description = "Run the host distribution plan, including the independent Rust client"
-run = [{ task = "sdk-tooling", args = ["distribution", "check"] }]
+[tasks.format]
+description = "Format Rust sources, documents and configuration"
+tools.dprint = "{{ vars.dprint_version }}"
+run = [
+  "dprint fmt --config .dprint.json --config-discovery=false",
+  "cargo fmt --all",
+]
+
+[tasks.check-package]
+description = "Verify Cargo packaging, client examples and migration command installation"
+run = [
+  "cargo package --locked --offline --allow-dirty",
+  "cargo package --locked --offline --allow-dirty --features legacy-sqlite",
+  "cargo run --locked --offline --example standalone-storage",
+  "cargo run --locked --offline --features legacy-sqlite --example standalone-storage",
+  "cargo test --locked --offline --features legacy-sqlite --test migration_cli -- --ignored",
+]

@@ -1,6 +1,6 @@
 # Development
 
-Run the repository checks from the repository root. Tests use owned temporary stores.
+Run the repository checks from the root of a Git checkout of the SDK. Tests use owned temporary stores.
 For installation and explicit writes, see the [overview](../README.md).
 
 ## Setup and checks
@@ -16,18 +16,22 @@ mise exec -- cargo fetch --locked
 mise run check
 ```
 
-`mise run check` and `mise run check-source` run formatting, Clippy and offline
-tests in both the default and `legacy-sqlite` builds. For a faster check while
-editing, run `cargo check --workspace --all-targets --locked --offline`. The
-storage crate is at the repository root, with source in `src/` and
-integration tests in `tests/`.
+`mise run check` runs the source and quality checks. Use `mise run check-source` for Rust
+formatting, Clippy and offline tests in both the default and `legacy-sqlite` builds. For a faster
+check while editing, run `cargo check --workspace --all-targets --locked --offline`. The
+storage crate is at the repository root, with source in `src/` and integration tests in `tests/`.
 
-Run `mise run check-quality` to check unused Rust dependencies and GitHub Actions
-workflows. The task installs its pinned lint tools when needed.
+Run `mise run check-quality` separately to check document and configuration formatting, unused Rust
+dependencies and workflow correctness. The task installs its pinned tools when needed. Use
+`mise run format` to apply dprint and Rust formatting.
 
-The [SDK workflow](../.github/workflows/check.yml) runs Rust checks on macOS and
-Windows x64, and checks local Markdown links. Manual runs can
-select macOS, Windows or both.
+The [repository workflow](../.github/workflows/check.yml) runs `check-quality` and
+Rust workspace tests at the declared minimum Rust version on Ubuntu, `check-source`
+on macOS 27, and x64 Rust workspace tests on Windows. Tests run in both feature
+configurations. Push and pull request checks also verify Markdown links. A manual
+source check includes the Ubuntu checks when selecting all platforms.
+Select the `distribution` operation to run the package and installation checks
+on macOS or Windows.
 
 The local and installed command checks use the same CLI fixture. It upgrades a
 legacy SQLite primary and checkpoint, verifies the original files are preserved,
@@ -39,128 +43,81 @@ the CLI built from the local checkout.
 cargo test --locked --offline --features legacy-sqlite --test migration_cli
 ```
 
-## Independent Rust client
+## Standalone Rust example
 
-Create a directory outside the SDK checkout and any Cargo workspace.
+Run the [storage example](../examples/standalone-storage.rs) in both feature modes:
 
 ```sh
-mkdir storage-example
+cargo run --locked --offline --example standalone-storage
+cargo run --locked --offline --features legacy-sqlite --example standalone-storage
+```
+
+The example starts with an empty temporary directory, saves and checkpoints opaque bytes,
+then makes a later edit through a second store handle. The first handle detects the newer
+snapshot and rejects a save based on the old generation. It restores the checkpoint by ID
+and reopens the store to verify the restored bytes.
+
+The default build omits SQLite. The `legacy-sqlite` example exercises the same native API
+with bundled SQLite enabled. The dependency graph test checks that the default Cargo graph
+excludes `rusqlite` and `libsqlite3-sys`, and that both use their `bundled` feature in the
+legacy graph. To inspect the resolved dependencies, run `cargo tree --locked`
+with or without `--features legacy-sqlite`.
+
+## Independent Rust client
+
+Create a fresh project outside the SDK checkout and any other Cargo workspace. Follow
+the [Rust toolchain setup](../README.md#rust-toolchain) and use Rust 1.99.1 or newer.
+
+```sh
+cargo new --edition 2024 storage-example
 cd storage-example
 ```
 
-Follow the [Rust toolchain setup](../README.md#rust-toolchain).
-
-Before initializing the binary project, save this `rust-toolchain.toml` in the
-client directory. Copy the `channel` from the
-[SDK toolchain file](../rust-toolchain.toml) at the revision you are using.
-
-```toml
-[toolchain]
-channel = "<SDK_RUST_VERSION>"
-profile = "minimal"
-```
-
-Initialize the client project in the same terminal.
-
-```text
-cargo init --edition 2024
-```
-
-Add [the default Git dependency](../README.md#rust-dependency) to `Cargo.toml`.
-Save the [client fixture](../fixtures/consumers/rust/src/main.rs) from the same
-published revision as `src/main.rs`.
-
-Create an empty fixture directory and pass its absolute path. Use a fresh
-directory for each run. The client leaves a `store` subdirectory there.
+Replace `<FULL_PUBLISHED_COMMIT_SHA>` with the reviewed SDK commit and copy the
+[storage example](../examples/standalone-storage.rs) from that same revision to `src/main.rs`.
+Install a C toolchain for the second run, which builds bundled SQLite.
 
 ```sh
-cargo run -- /absolute/path/to/empty-fixture-directory
+cargo add configuration-storage --git https://github.com/naviapps/configuration-storage.git --rev '<FULL_PUBLISHED_COMMIT_SHA>'
+cargo add tempfile@3
+cargo run --locked
+cargo run --locked --features configuration-storage/legacy-sqlite
 ```
 
-In Windows PowerShell, create and pass a fresh temporary directory.
+The example owns its temporary store and checks saves, conflicts and recovery.
+Keep the resulting lockfile for reproducible client builds.
+The [storage upgrade guide](RECOVERY.md#storage-upgrade)
+shows how to install the migration command from the matching SDK revision. After publication,
+repeat with the corresponding registry dependency.
 
-```powershell
-$fixtureDirectory = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
-New-Item -ItemType Directory -Path $fixtureDirectory | Out-Null
-cargo run -- $fixtureDirectory
-```
+## Cargo package checks
 
-The client saves and checkpoints opaque bytes, then makes a later edit through
-a second store handle. The first handle detects the newer snapshot and rejects
-a save based on the old generation. The client restores the checkpoint by ID
-and reopens the store to verify the restored bytes in the default build.
-
-### Legacy SQLite
-
-Repeat the client setup in a fresh directory outside the SDK checkout and any
-Cargo workspace. Use the same published revision and `src/main.rs` fixture. Add
-`features = ["legacy-sqlite"]` to the [Git dependency](../README.md#rust-dependency)
-and run the client with a fresh fixture directory. The client verifies the same
-native store operations with bundled SQLite enabled.
-
-The [storage upgrade guide](RECOVERY.md#storage-upgrade) shows how to install
-`configuration-storage-migrate` from the same revision, upgrade a legacy store,
-list its candidates and export a recovery copy. The
-[maintainer distribution checks](#maintainer-distribution-checks) run the
-[shared migration fixture](../fixtures/consumers/rust/migration_export.rs) with
-the installed command.
-
-### Maintainer evidence
-
-From a clean, committed checkout, run the independent Git dependency check:
+Run the package and install checks on macOS and Windows using a native C toolchain for
+bundled SQLite. Windows ARM64 hosts can also use ARM64-hosted MSVC and x64 emulation.
 
 ```sh
-mise run sdk-tooling -- rust-consumers
+mise run check-package
 ```
 
-The client resolves the exact SDK commit through a local Git mirror and fetches
-dependencies from crates.io into a fresh Cargo home. It then builds the fixture
-offline using the resulting lockfile. It runs the fixture with the default
-dependency and with `legacy-sqlite` enabled. The default graph excludes SQLite,
-and the legacy build requires the bundled SQLite feature and a C compiler.
+Cargo creates and verifies the crate archive with both feature sets. The task runs the
+storage example in both modes and uses `cargo install --path .` with `legacy-sqlite` to
+install the migration command into a temporary directory. The installed executable runs
+the [same CLI fixture](../tests/fixtures/migration_export.rs) as the source tests.
 
-If the checkout is shallow, provide a complete local repository or bundle
-containing its exact commit:
-
-```sh
-mise run sdk-tooling -- rust-consumers \
-  --git-source /absolute/verified/configuration-storage.bundle \
-  --evidence /absolute/owned-artifacts/storage-rust-consumer.json
-```
-
-Choose an unused evidence path outside the checkout for the report and its
-companion lock and metadata. On Windows, install the MSVC C++ tools for x64
-and add `--windows-architecture x64` to use that target. Windows ARM64 hosts
-need ARM64-hosted MSVC and x64 emulation.
-
-## Maintainer distribution checks
-
-[sdk-tooling.toml](../sdk-tooling.toml) pins Rust SDK Tooling and declares the local
-and hosted distribution plans. Run `mise run check-distribution` for the
-independent Git client on both platforms, unused dependencies and workflow
-checks on macOS, and locked workspace tests with `legacy-sqlite` on Windows x64.
-On both platforms, the plan builds the fixture driver in the workspace target
-directory. The driver installs `configuration-storage-migrate` from the exact
-published Git revision with its own fresh Cargo home, build and install
-directories, then runs the shared CLI fixture. Run the full plan at a published
-commit.
-Use the SDK workflow for Rust formatting and the other source checks at the
-same commit.
-
-The [public Rust SDK Tooling workflow](https://github.com/naviapps/rust-sdk-tooling/actions/workflows/check-sdk-distribution.yml)
-runs the Rust distribution plans on macOS and Windows x64. Dispatch it with
-the full SDK commit SHA on `main`.
-
-```sh
-gh workflow run check-sdk-distribution.yml -R naviapps/rust-sdk-tooling \
-  -f sdk=configuration-storage -f "revision=$(git rev-parse HEAD)"
-```
+The package checks permit uncommitted files for local development. Before release, repeat
+`mise run check` and `mise run check-package` from the clean checkout to be published.
+Check the package contents with `cargo package --locked --list`. Once registry publishing
+is configured, publish with `cargo publish --locked`, then use the published crates.io
+version in consumer manifests and lockfiles. The [storage upgrade guide](RECOVERY.md#storage-upgrade)
+describes installing the migration command for an application using that released version.
 
 ## Third-party notices
 
 When distributing a binary built with this crate, retain the
 [ConfigurationStorage license](../LICENSE) and the notices from Cargo archives
-verified against the application's lockfile. For bundled SQLite, retain the
+verified against the application's lockfile using
+[Cargo License Notices](https://github.com/naviapps/cargo-license-notices).
+For bundled SQLite, retain the
 disclaimer from `libsqlite3-sys/sqlite3/sqlite3.h` alongside that crate's MIT
 license. Collect the Rust standard-library notices from the compiler used to
 build the binary.
