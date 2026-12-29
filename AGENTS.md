@@ -9,9 +9,10 @@ Use Git on main and commit coherent, verified changes. Coordinate commits,
 publication, artifact builds, CI/service/VM lifecycle and consumer pins at repository
 scope. Preserve user data, unsaved edits, original recovery, human QA and sealed releases. No real
 customer/security/credential/sharing changes. Keep Rust source checks and public
-GitHub-hosted CI independent of private dependencies. Use the public Rust SDK Tooling
-revision in `sdk-tooling.toml` for shared checks and distribution validation. Use login:false
-and task-scoped tools. Maintain documentation and comments in English.
+GitHub-hosted CI independent of private dependencies. Keep source and distribution
+workflows in this repository and use `mise run check-package` for local Cargo
+package and installation checks. Use login:false and task-scoped tools. Maintain
+documentation and comments in English.
 
 Use Git commit revisions for SDK development. Create version tags and releases
 only when explicitly requested for distribution.
