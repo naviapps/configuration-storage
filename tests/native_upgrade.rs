@@ -1,4 +1,9 @@
+#[cfg(feature = "legacy-sqlite")]
+#[path = "fixtures/family.rs"]
+mod family;
 use configuration_storage::Snapshot;
+#[cfg(feature = "legacy-sqlite")]
+use family::{FAMILY_SUFFIXES, family_bytes, family_member};
 #[cfg(feature = "legacy-sqlite")]
 #[path = "fixtures/legacy.rs"]
 mod legacy;
@@ -19,9 +24,6 @@ const OWNER: &str = "native-upgrade.tests";
 const LEGACY_ID: &str = "32fe54b4-8f62-46ca-9012-07f11ec9483d";
 #[cfg(feature = "legacy-sqlite")]
 const LEGACY_BACKUP_ID: &str = "9d9b5028-3cc1-4444-b7e1-4352dd509946";
-#[cfg(feature = "legacy-sqlite")]
-const FAMILY_SUFFIXES: [&str; 4] = ["", "-journal", "-wal", "-shm"];
-
 fn configuration(root: &Path) -> Configuration {
     Configuration {
         directory: root.to_owned(),
@@ -50,22 +52,49 @@ fn write_legacy_row(database: &Connection, payload: &[u8]) {
 }
 
 #[cfg(feature = "legacy-sqlite")]
-fn family_member(database: &Path, suffix: &str) -> PathBuf {
-    let mut name = database.file_name().unwrap().to_owned();
-    name.push(suffix);
-    database.with_file_name(name)
+fn wal_snapshot(checkpoint: &[u8], committed: &[u8]) -> [Option<Vec<u8>>; 4] {
+    let incoming = tempfile::tempdir().unwrap();
+    let source = incoming.path().join("source.sqlite");
+    let db = legacy_database(&source, checkpoint);
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    write_legacy_row(&db, committed);
+    let original = family_bytes(&source);
+    assert!(original[2].as_ref().unwrap().len() > 32);
+    assert!(original[3].is_some());
+    assert!(
+        !original[0]
+            .as_ref()
+            .unwrap()
+            .windows(committed.len())
+            .any(|bytes| bytes == committed)
+    );
+    db.close().unwrap();
+    original
 }
 
 #[cfg(feature = "legacy-sqlite")]
-fn family_bytes(database: &Path) -> [Option<Vec<u8>>; 4] {
-    FAMILY_SUFFIXES.map(|suffix| {
-        let path = family_member(database, suffix);
-        match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => panic!("read {}: {error}", path.display()),
-        }
-    })
+fn hot_journal_snapshot(committed: &[u8], dirty: u8) -> [Option<Vec<u8>>; 4] {
+    let incoming = tempfile::tempdir().unwrap();
+    let source = incoming.path().join("source.sqlite");
+    let db = legacy_database(&source, committed);
+    let main_before = fs::read(&source).unwrap();
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")
+        .unwrap();
+    write_legacy_row(&db, &vec![dirty; committed.len()]);
+    // Flush dirty pages while SQLite still holds the uncommitted transaction.
+    db.cache_flush().unwrap();
+    let original = family_bytes(&source);
+    assert_ne!(original[0].as_deref().unwrap(), main_before);
+    assert!(
+        original[1]
+            .as_deref()
+            .unwrap()
+            .starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    db.close().unwrap();
+    original
 }
 
 #[cfg(feature = "legacy-sqlite")]
@@ -239,25 +268,9 @@ fn wal_upgrade_keeps_the_sqlite_family_and_legacy_backup_intact() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let database = legacy_root(root);
-    let incoming = tempfile::tempdir().unwrap();
-    let source = incoming.path().join("source.sqlite");
-    let db = legacy_database(&source, b"checkpointed bytes");
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
-        .unwrap();
     let committed = b"committed WAL payload\0\xff";
-    write_legacy_row(&db, committed);
-    let original = family_bytes(&source);
-    assert!(original[2].as_ref().unwrap().len() > 32);
-    assert!(original[3].is_some());
-    assert!(
-        !original[0]
-            .as_ref()
-            .unwrap()
-            .windows(committed.len())
-            .any(|bytes| bytes == committed)
-    );
+    let original = wal_snapshot(b"checkpointed bytes", committed);
     write_family(&database, &original);
-    db.close().unwrap();
 
     let backup_path = root.join("Backups").join("snapshot.sqlite");
     fs::create_dir(backup_path.parent().unwrap()).unwrap();
@@ -366,26 +379,8 @@ fn restoring_a_legacy_backup_recovers_a_hot_journal_on_a_copy() {
     let root = directory.path();
     let database = legacy_root(root);
     let committed = vec![0x42; 16 * 1024];
-    let incoming = tempfile::tempdir().unwrap();
-    let source = incoming.path().join("source.sqlite");
-    let db = legacy_database(&source, &committed);
-    let main_before = fs::read(&source).unwrap();
-    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")
-        .unwrap();
-    write_legacy_row(&db, &vec![0x24; committed.len()]);
-    // Flush dirty pages while SQLite still holds the uncommitted transaction.
-    db.cache_flush().unwrap();
-    let original = family_bytes(&source);
-    assert_ne!(original[0].as_deref().unwrap(), main_before);
-    assert!(
-        original[1]
-            .as_deref()
-            .unwrap()
-            .starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
-    );
+    let original = hot_journal_snapshot(&committed, 0x24);
     write_family(&database, &original);
-    db.execute_batch("ROLLBACK").unwrap();
-    db.close().unwrap();
 
     let backup_path = root
         .join("Backups")
@@ -438,39 +433,18 @@ fn explicit_upgrade_keeps_distinct_wal_and_hot_rollback_snapshots() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let primary = legacy_root(root);
-    let incoming = tempfile::tempdir().unwrap();
-    let wal_source = incoming.path().join("wal.sqlite");
-    let database = legacy_database(&wal_source, b"checkpointed primary");
-    database
-        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
-        .unwrap();
     let current = b"current primary in WAL";
-    write_legacy_row(&database, current);
-    let primary_family = family_bytes(&wal_source);
-    assert!(primary_family[2].as_ref().unwrap().len() > 32);
+    let primary_family = wal_snapshot(b"checkpointed primary", current);
     write_family(&primary, &primary_family);
-    database.close().unwrap();
 
     let backup = root
         .join("Backups")
         .join(format!("{LEGACY_BACKUP_ID}.sqlite"));
     fs::create_dir(backup.parent().unwrap()).unwrap();
     fs::write(root.join("active-backup"), LEGACY_BACKUP_ID).unwrap();
-    let rollback_source = incoming.path().join("rollback.sqlite");
     let original_checkpoint = vec![0x9a; 16 * 1024];
-    let database = legacy_database(&rollback_source, &original_checkpoint);
-    let before = fs::read(&rollback_source).unwrap();
-    database
-        .execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")
-        .unwrap();
-    write_legacy_row(&database, &vec![0xab; original_checkpoint.len()]);
-    database.cache_flush().unwrap();
-    let backup_family = family_bytes(&rollback_source);
-    assert_ne!(backup_family[0].as_deref().unwrap(), before);
-    assert!(backup_family[1].as_ref().unwrap().len() > 16);
+    let backup_family = hot_journal_snapshot(&original_checkpoint, 0xab);
     write_family(&backup, &backup_family);
-    database.execute_batch("ROLLBACK").unwrap();
-    database.close().unwrap();
 
     let store = ConfigurationStore::open_existing(configuration(root)).unwrap();
     let Snapshot::Initialized(loaded) = store.load().unwrap() else {

@@ -34,6 +34,11 @@ enum SelectorPublication {
     Replace,
 }
 
+enum GenerationSource<'a> {
+    New(&'a [u8]),
+    Preserve(&'a VerifiedSnapshot),
+}
+
 enum BackupPurpose {
     Restore,
     Rotate,
@@ -447,8 +452,7 @@ impl ConfigurationStore {
         }
         self.publish_generation(
             layout,
-            payload,
-            None,
+            GenerationSource::New(payload),
             SelectorPublication::Create,
             changed,
             |reservation| {
@@ -898,7 +902,6 @@ impl ConfigurationStore {
             (temporary, digest.finalize().into()),
             &directory,
             &self.root().join(layout.active_backup()),
-            layout,
             ErrorCode::BackupChanged,
             |reserved| {
                 #[cfg(test)]
@@ -932,8 +935,7 @@ impl ConfigurationStore {
         // payload and editing generation stay the same, as does the old backup.
         self.publish_generation(
             Layout::Legacy,
-            &current.payload,
-            Some(current),
+            GenerationSource::Preserve(current),
             SelectorPublication::Create,
             changed,
             |_| validate(),
@@ -1170,14 +1172,19 @@ impl ConfigurationStore {
         } else {
             SelectorPublication::Create
         };
-        self.publish_generation(layout, payload, None, publication, changed, |_| validate())
+        self.publish_generation(
+            layout,
+            GenerationSource::New(payload),
+            publication,
+            changed,
+            |_| validate(),
+        )
     }
 
     fn publish_generation(
         &self,
         source_layout: Layout,
-        payload: &[u8],
-        unchanged: Option<&VerifiedSnapshot>,
+        source: GenerationSource<'_>,
         publication: SelectorPublication,
         changed: ErrorCode,
         validate: impl Fn(Option<&OsStr>) -> Result<(), Failure>,
@@ -1191,8 +1198,8 @@ impl ConfigurationStore {
             .rand_bytes(filesystem::GENERATION_STAGE_RANDOM_LENGTH)
             .tempdir_in(&directory)?;
         let mut digest = Sha256::new();
-        let (temporary, generation) = match unchanged {
-            Some(row) => (
+        let (temporary, generation) = match source {
+            GenerationSource::Preserve(row) => (
                 native_snapshot::stage_checkpoint(
                     staging.path(),
                     &self.configuration,
@@ -1201,7 +1208,7 @@ impl ConfigurationStore {
                 )?,
                 row.generation.clone(),
             ),
-            None => native_snapshot::stage_new(
+            GenerationSource::New(payload) => native_snapshot::stage_new(
                 staging.path(),
                 &self.configuration,
                 payload,
@@ -1212,7 +1219,6 @@ impl ConfigurationStore {
             (temporary, digest.finalize().into()),
             &directory,
             &selector,
-            layout,
             changed,
             |reserved| {
                 drop(staging);
@@ -1268,14 +1274,13 @@ impl ConfigurationStore {
         (temporary, digest): (tempfile::TempPath, [u8; 32]),
         directory: &Path,
         selector: &Path,
-        layout: Layout,
         changed: ErrorCode,
         validate: impl FnOnce(&OsStr) -> Result<SelectorPublication, Failure>,
         readback: impl FnOnce(&Path, [u8; 32]) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
         filesystem::require_staged_file(&temporary, changed)?;
         let id = Uuid::new_v4().to_string();
-        let filename = layout.snapshot_filename(&id);
+        let filename = Layout::Native.snapshot_filename(&id);
         let candidate = directory.join(&filename);
         let staged_selector = filesystem::staged_file(selector, id.as_bytes())?.into_temp_path();
         filesystem::persist_new(temporary, &candidate)?;

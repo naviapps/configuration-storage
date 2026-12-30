@@ -29,20 +29,10 @@ fn selected(root: &Path) -> PathBuf {
 }
 
 #[cfg(feature = "legacy-sqlite")]
-fn family_member(database: &Path, suffix: &str) -> PathBuf {
-    let mut path = database.as_os_str().to_os_string();
-    path.push(suffix);
-    path.into()
-}
-
+#[path = "fixtures/family.rs"]
+mod family;
 #[cfg(feature = "legacy-sqlite")]
-fn legacy_family_bytes(database: &Path) -> [Option<Vec<u8>>; 4] {
-    ["", "-journal", "-wal", "-shm"].map(|suffix| match fs::read(family_member(database, suffix)) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => panic!("Could not read {}{suffix}: {error}", database.display()),
-    })
-}
+use family::{family_bytes, family_member};
 
 #[test]
 fn first_save_retries_after_abandoned_private_staging() {
@@ -806,7 +796,7 @@ fn a_legacy_journal_change_invalidates_restore_without_mutating_the_family() {
     // Loading can ask SQLite to inspect its journal. Restore review must read raw bytes.
     let reviewed_journal = [5, 4, 3, 255];
     fs::write(&journal, reviewed_journal).unwrap();
-    let reviewed_family = legacy_family_bytes(&primary);
+    let reviewed_family = family_bytes(&primary);
     assert_eq!(reviewed_family[0].as_deref(), Some(damaged.as_slice()));
     assert_eq!(
         reviewed_family[1].as_deref(),
@@ -815,7 +805,7 @@ fn a_legacy_journal_change_invalidates_restore_without_mutating_the_family() {
     let approved = [0, 255, 128, 42];
     let token = writer.prepare_restore(&approved).unwrap();
     assert_eq!(fs::read_to_string(&selector).unwrap(), selection);
-    assert_eq!(legacy_family_bytes(&primary), reviewed_family);
+    assert_eq!(family_bytes(&primary), reviewed_family);
 
     let changed_journal = [4, 4, 3, 255];
     fs::write(&journal, changed_journal).unwrap();
@@ -827,7 +817,7 @@ fn a_legacy_journal_change_invalidates_restore_without_mutating_the_family() {
         ErrorCode::RestoreChanged
     );
     assert_eq!(fs::read_to_string(&selector).unwrap(), selection);
-    assert_eq!(legacy_family_bytes(&primary), changed_family);
+    assert_eq!(family_bytes(&primary), changed_family);
     assert_eq!(fs::read_dir(generations).unwrap().count(), original_entries);
 
     let refreshed = writer.prepare_restore(&approved).unwrap();
@@ -837,7 +827,7 @@ fn a_legacy_journal_change_invalidates_restore_without_mutating_the_family() {
     assert!(!restored.generation.is_empty());
     assert!(selected(&root).is_file());
     assert_eq!(fs::read_to_string(&selector).unwrap(), selection);
-    assert_eq!(legacy_family_bytes(&primary), changed_family);
+    assert_eq!(family_bytes(&primary), changed_family);
     assert_eq!(
         store(&root).load().unwrap(),
         Snapshot::Initialized(restored.clone())

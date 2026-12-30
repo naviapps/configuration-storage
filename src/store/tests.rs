@@ -648,7 +648,6 @@ fn fresh_publication_rejects_valid_bytes_substituted_after_staging() {
         (stage, digest.finalize().into()),
         &directory,
         &selector,
-        layout,
         ErrorCode::Conflict,
         |_| Ok(SelectorPublication::Create),
         |_, _| panic!("substituted snapshot was selected"),
