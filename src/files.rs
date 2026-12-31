@@ -1,4 +1,9 @@
-use crate::{ErrorCode, Failure, MAXIMUM_RAW_RECOVERY_BYTES, digest_hex, hash_length_prefixed};
+//! File system primitives: locking, atomic publication, raw copies and fingerprints.
+
+use crate::{
+    Error, ErrorKind, Result,
+    snapshot::{hash_length_prefixed, hex},
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -6,10 +11,11 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 use uuid::Uuid;
 
+pub(crate) const LOCK_FILE: &str = "store.lock";
+pub(crate) const RECOVERY_DIRECTORY: &str = "Recovery";
 pub(crate) const GENERATION_STAGE_PREFIX: &str = ".generation-";
 pub(crate) const GENERATION_STAGE_DATABASE_PREFIX: &str = ".tmp";
 pub(crate) const GENERATION_STAGE_RANDOM_LENGTH: usize = 6;
@@ -20,6 +26,8 @@ const SNAPSHOT_SUFFIX: &str = ".sqlite";
 const NATIVE_SNAPSHOT_SUFFIX: &str = ".snapshot";
 const SIDECAR_SUFFIXES: [&str; 3] = ["-journal", "-wal", "-shm"];
 const SMALL_FILE_LIMIT: usize = 4096;
+/// The most bytes that one raw copy or comparison reads.
+const MAX_RAW_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The old names stay reserved so an older process can never select a native file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,9 +37,9 @@ pub(crate) enum Layout {
 }
 
 impl Layout {
-    pub(crate) fn require_decoder(self) -> Result<Self, Failure> {
+    pub(crate) fn require_decoder(self) -> Result<Self> {
         if self == Self::Legacy && !cfg!(feature = "legacy-sqlite") {
-            return Err(Failure::new(ErrorCode::LegacyMigrationRequired));
+            return Err(ErrorKind::LegacyFormat.into());
         }
         Ok(self)
     }
@@ -86,7 +94,7 @@ pub(crate) fn backup_layout(
     root: &Path,
     reservation: Option<&OsStr>,
     store_layout: Layout,
-) -> Result<Layout, Failure> {
+) -> Result<Layout> {
     if store_layout == Layout::Legacy {
         return Ok(Layout::Legacy);
     }
@@ -102,7 +110,7 @@ pub(crate) fn has_backup_evidence(
     root: &Path,
     layout: Layout,
     reservation: Option<&OsStr>,
-) -> Result<bool, Failure> {
+) -> Result<bool> {
     if exists(&root.join(layout.active_backup()))? {
         return Ok(true);
     }
@@ -133,24 +141,22 @@ pub(crate) fn private_new_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-pub(crate) fn regular(path: &Path) -> Result<(), Failure> {
+pub(crate) fn regular(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.is_symlink() {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
     Ok(())
 }
+
 /// Open without following a replaced final link or blocking on a substituted FIFO.
-pub(crate) fn open_regular(path: &Path) -> Result<File, Failure> {
-    open_regular_with(path, Failure::from)
+pub(crate) fn open_regular(path: &Path) -> Result<File> {
+    open_regular_with(path, Error::from)
 }
 
-fn open_regular_with(
-    path: &Path,
-    map_io: impl Fn(std::io::Error) -> Failure,
-) -> Result<File, Failure> {
+fn open_regular_with(path: &Path, map_io: impl Fn(std::io::Error) -> Error) -> Result<File> {
     if !fs::symlink_metadata(path).map_err(&map_io)?.is_file() {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -174,30 +180,28 @@ fn no_follow(options: &mut OpenOptions) {
     }
 }
 
-fn validate_regular_handle(
-    file: &File,
-    map_io: impl Fn(std::io::Error) -> Failure,
-) -> Result<(), Failure> {
+fn validate_regular_handle(file: &File, map_io: impl Fn(std::io::Error) -> Error) -> Result<()> {
     let metadata = file.metadata().map_err(map_io)?;
     #[cfg(windows)]
     reject_reparse_point(&metadata)?;
     if !metadata.is_file() {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn reject_reparse_point(metadata: &fs::Metadata) -> Result<(), Failure> {
+fn reject_reparse_point(metadata: &fs::Metadata) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
     Ok(())
 }
+
 /// Distinguishes absence from unreadable entries and dangling symlinks.
-pub(crate) fn exists(path: &Path) -> Result<bool, Failure> {
+pub(crate) fn exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -212,9 +216,9 @@ pub(crate) fn valid_absolute_path(path: &Path) -> bool {
 }
 
 /// Resolves host parent aliases and reports whether the root was observed to exist.
-pub(crate) fn resolve_root(path: &Path) -> Result<(PathBuf, bool), Failure> {
+pub(crate) fn resolve_root(path: &Path) -> Result<(PathBuf, bool)> {
     if !valid_absolute_path(path) {
-        return Err(Failure::new(ErrorCode::InvalidConfiguration));
+        return Err(ErrorKind::InvalidInput.into());
     }
     // Strip trailing separators and `.` before checking the root itself for links.
     let supplied: PathBuf = path.components().collect();
@@ -233,23 +237,16 @@ pub(crate) fn resolve_root(path: &Path) -> Result<(PathBuf, bool), Failure> {
             }
             return Ok((resolved, root_exists));
         }
-        missing.push(
-            ancestor
-                .file_name()
-                .ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?,
-        );
-        ancestor = ancestor
-            .parent()
-            .ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
+        missing.push(ancestor.file_name().ok_or(ErrorKind::InvalidInput)?);
+        ancestor = ancestor.parent().ok_or(ErrorKind::InvalidInput)?;
     }
 }
-pub(crate) fn directory(path: &Path) -> Result<(), Failure> {
+
+pub(crate) fn directory(path: &Path) -> Result<()> {
     if exists(path)? {
         return existing_directory(path);
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
+    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
     directory(parent)?;
     let created = {
         #[cfg(unix)]
@@ -272,17 +269,18 @@ pub(crate) fn directory(path: &Path) -> Result<(), Failure> {
     // A synced child alone does not make its new entry in the parent durable.
     sync_directory(parent)
 }
-pub(crate) fn existing_directory(path: &Path) -> Result<(), Failure> {
+
+pub(crate) fn existing_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || metadata.is_symlink() {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
     Ok(())
 }
 
 /// Identifies the private layout left by a generation write before publication.
 /// The directory and its bytes remain available for manual inspection.
-pub(crate) fn is_generation_stage(entry: &fs::DirEntry) -> Result<bool, Failure> {
+pub(crate) fn is_generation_stage(entry: &fs::DirEntry) -> Result<bool> {
     let name = entry.file_name();
     if !name
         .to_str()
@@ -325,7 +323,7 @@ fn generation_stage_name(name: &str, prefix: &str) -> bool {
 }
 
 /// An absent backup selector may only refer to the original fixed-name layout.
-pub(crate) fn legacy_backup_only(directory: &Path) -> Result<bool, Failure> {
+pub(crate) fn legacy_backup_only(directory: &Path) -> Result<bool> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         if !legacy_backup_layout_member(&entry, &entry.file_name())? {
@@ -335,7 +333,7 @@ pub(crate) fn legacy_backup_only(directory: &Path) -> Result<bool, Failure> {
     Ok(true)
 }
 
-fn legacy_backup_layout_member(entry: &fs::DirEntry, name: &OsStr) -> Result<bool, Failure> {
+fn legacy_backup_layout_member(entry: &fs::DirEntry, name: &OsStr) -> Result<bool> {
     if name
         .to_str()
         .is_some_and(|name| strip_sidecar_suffix(name) == LEGACY_BACKUP_FILE)
@@ -345,7 +343,7 @@ fn legacy_backup_layout_member(entry: &fs::DirEntry, name: &OsStr) -> Result<boo
     is_desktop_metadata(entry, name)
 }
 
-fn is_desktop_metadata(entry: &fs::DirEntry, name: &OsStr) -> Result<bool, Failure> {
+fn is_desktop_metadata(entry: &fs::DirEntry, name: &OsStr) -> Result<bool> {
     // Finder and Explorer can add metadata without changing which checkpoint
     // the legacy directory selects. Leave these ordinary files untouched.
     let desktop_metadata = name.to_str().is_some_and(|name| {
@@ -355,6 +353,7 @@ fn is_desktop_metadata(entry: &fs::DirEntry, name: &OsStr) -> Result<bool, Failu
     });
     Ok(desktop_metadata && entry.file_type()?.is_file())
 }
+
 fn strip_sidecar_suffix(name: &str) -> &str {
     SIDECAR_SUFFIXES
         .into_iter()
@@ -372,7 +371,7 @@ fn family_paths(path: &Path) -> impl Iterator<Item = PathBuf> {
     std::iter::once(family_member(path, "")).chain(sidecar_paths(path))
 }
 
-pub(crate) fn has_sidecars(path: &Path) -> Result<bool, Failure> {
+pub(crate) fn has_sidecars(path: &Path) -> Result<bool> {
     for member in sidecar_paths(path) {
         if exists(&member)? {
             return Ok(true);
@@ -386,30 +385,36 @@ pub(crate) fn family_member(path: &Path, suffix: &str) -> PathBuf {
     name.push(suffix);
     path.with_file_name(name)
 }
-pub(crate) fn small_file(path: &Path) -> Result<Vec<u8>, Failure> {
+
+pub(crate) fn small_file(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     open_regular(path)?
         .take((SMALL_FILE_LIMIT + 1) as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() > SMALL_FILE_LIMIT {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
     Ok(bytes)
 }
 
 /// A missing marker is distinct from a present but unreadable or invalid marker.
-pub(crate) fn read_selector<T>(
-    path: &Path,
-    project: impl FnOnce(&str) -> T,
-) -> Result<Option<T>, Failure> {
+pub(crate) fn read_selector<T>(path: &Path, project: impl FnOnce(&str) -> T) -> Result<Option<T>> {
     if !exists(path)? {
         return Ok(None);
     }
     let bytes = small_file(path)?;
-    let id = selector_id(&bytes).ok_or_else(|| Failure::new(ErrorCode::InvalidStoredData))?;
+    let id = selector_id(&bytes).ok_or(ErrorKind::Damaged)?;
     Ok(Some(project(id)))
 }
+
 pub(crate) struct StoreLock(File);
+
+#[cfg(all(test, unix))]
+impl StoreLock {
+    pub(crate) fn inherit(&self) -> File {
+        self.0.try_clone().unwrap()
+    }
+}
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
@@ -419,19 +424,21 @@ impl Drop for StoreLock {
     }
 }
 
-pub(crate) fn lock(root: &Path) -> Result<StoreLock, Failure> {
+pub(crate) fn lock(root: &Path) -> Result<StoreLock> {
     open_lock(root, true)
 }
-pub(crate) fn existing_lock(root: &Path) -> Result<StoreLock, Failure> {
+
+pub(crate) fn existing_lock(root: &Path) -> Result<StoreLock> {
     open_lock(root, false)
 }
-fn open_lock(root: &Path, create: bool) -> Result<StoreLock, Failure> {
-    let path = root.join("store.lock");
+
+fn open_lock(root: &Path, create: bool) -> Result<StoreLock> {
+    let path = root.join(LOCK_FILE);
     let existed = exists(&path)?;
     if existed {
         regular(&path)?;
     } else if !create {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
     let mut options = OpenOptions::new();
     options
@@ -460,20 +467,19 @@ fn open_lock(root: &Path, create: bool) -> Result<StoreLock, Failure> {
         }
         result => {
             let file = result?;
-            validate_regular_handle(&file, Failure::from)?;
+            validate_regular_handle(&file, Error::from)?;
             file
         }
     };
     file.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => Failure::new(ErrorCode::Busy),
-        std::fs::TryLockError::Error(_) => Failure::new(ErrorCode::IoFailure),
+        std::fs::TryLockError::WouldBlock => Error::from(ErrorKind::Busy),
+        std::fs::TryLockError::Error(error) => error.into(),
     })?;
     Ok(StoreLock(file))
 }
-pub(crate) fn staged_file(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, Failure> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?;
+
+pub(crate) fn staged_file(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
     stage_parts(parent, &tempfile::Builder::new(), &[bytes])
 }
 
@@ -481,7 +487,7 @@ pub(crate) fn stage_parts(
     parent: &Path,
     builder: &tempfile::Builder<'_, '_>,
     parts: &[&[u8]],
-) -> Result<tempfile::NamedTempFile, Failure> {
+) -> Result<tempfile::NamedTempFile> {
     // Replacements retain file attributes on Windows; staging must use normal files.
     let mut file = builder.make_in(parent, private_new_file)?;
     for part in parts {
@@ -490,14 +496,13 @@ pub(crate) fn stage_parts(
     file.as_file().sync_all()?;
     Ok(file)
 }
-pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+
+pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let staged = staged_file(path, bytes)?.into_temp_path();
     persist_new(staged, path)?;
-    sync_directory(
-        path.parent()
-            .ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?,
-    )
+    sync_directory(path.parent().ok_or(ErrorKind::InvalidInput)?)
 }
+
 /// Publishes a staged file without replacing an existing entry. The caller
 /// syncs the destination directory after publication.
 pub(crate) fn persist_new(source: tempfile::TempPath, destination: &Path) -> std::io::Result<()> {
@@ -516,7 +521,8 @@ pub(crate) fn persist_new(source: tempfile::TempPath, destination: &Path) -> std
         Ok(())
     }
 }
-pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<(), Failure> {
+
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
     if exists(destination)? {
         regular(destination)?;
     }
@@ -524,12 +530,9 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<(), Fa
     fs::rename(source, destination)?;
     #[cfg(windows)]
     move_file(source, destination, true)?;
-    sync_directory(
-        destination
-            .parent()
-            .ok_or_else(|| Failure::new(ErrorCode::InvalidConfiguration))?,
-    )
+    sync_directory(destination.parent().ok_or(ErrorKind::InvalidInput)?)
 }
+
 #[cfg(windows)]
 fn move_file(source: &Path, destination: &Path, replace: bool) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -553,32 +556,26 @@ fn move_file(source: &Path, destination: &Path, replace: bool) -> std::io::Resul
     }
     Ok(())
 }
-pub(crate) fn sync_directory(path: &Path) -> Result<(), Failure> {
+
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
 }
-/// Modification dates are metadata, not an integrity condition. Preserve signed
-/// Unix seconds for valid files written before the epoch, including fractions.
-pub(crate) fn modification_time(metadata: &fs::Metadata) -> Result<f64, Failure> {
-    Ok(match metadata.modified()?.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs_f64(),
-        Err(error) => -error.duration().as_secs_f64(),
-    })
-}
-pub(crate) fn preserve_family(path: &Path, root: &Path) -> Result<PathBuf, Failure> {
+
+pub(crate) fn preserve_family(path: &Path, root: &Path) -> Result<PathBuf> {
     let expected = family_fingerprint(path)?;
-    let parent = root.join("Recovery");
+    let parent = root.join(RECOVERY_DIRECTORY);
     directory(&parent)?;
-    let destination = parent.join(digest_hex(expected));
+    let destination = parent.join(hex(expected));
     if exists(&destination)? {
         existing_directory(&destination)?;
         require_family_fingerprint(
             &destination.join(path.file_name().unwrap()),
             expected,
-            ErrorCode::InvalidStoredData,
+            ErrorKind::Damaged,
         )?;
         require_family_revision(path, expected)?;
         // Finish publication durability even after an earlier process stopped
@@ -596,13 +593,13 @@ pub(crate) fn preserve_family(path: &Path, root: &Path) -> Result<PathBuf, Failu
     require_family_fingerprint(
         &result.join(path.file_name().unwrap()),
         expected,
-        ErrorCode::Busy,
+        ErrorKind::Busy,
     )?;
     require_family_revision(path, expected)?;
     if exists(&destination)? {
         existing_directory(&destination)?;
         if family_fingerprint(&destination.join(path.file_name().unwrap()))? != expected {
-            return Err(Failure::new(ErrorCode::InvalidStoredData));
+            return Err(ErrorKind::Damaged.into());
         }
     } else {
         fs::rename(result, &destination)?;
@@ -614,14 +611,14 @@ pub(crate) fn preserve_family(path: &Path, root: &Path) -> Result<PathBuf, Failu
 
 /// Refuse oversized or non-regular managed members before SQLite sees them.
 #[cfg(feature = "legacy-sqlite")]
-pub(crate) fn check_raw_family_size(path: &Path) -> Result<(), Failure> {
-    let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
+pub(crate) fn check_raw_family_size(path: &Path) -> Result<()> {
+    let mut remaining = MAX_RAW_BYTES;
     for member in family_paths(path) {
         match fs::symlink_metadata(member) {
             Ok(metadata) if metadata.is_file() => {
                 consume_raw_bytes(&mut remaining, metadata.len())?
             }
-            Ok(_) => return Err(Failure::new(ErrorCode::InvalidStoredData)),
+            Ok(_) => return Err(ErrorKind::Damaged.into()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -632,16 +629,16 @@ pub(crate) fn check_raw_family_size(path: &Path) -> Result<(), Failure> {
 fn require_family_fingerprint(
     path: &Path,
     expected: [u8; 32],
-    invalid_copy: ErrorCode,
-) -> Result<(), Failure> {
+    invalid_copy: ErrorKind,
+) -> Result<()> {
     if family_fingerprint(path)? != expected {
-        return Err(Failure::new(invalid_copy));
+        return Err(invalid_copy.into());
     }
     Ok(())
 }
 
-pub(crate) fn require_family_revision(path: &Path, expected: [u8; 32]) -> Result<(), Failure> {
-    require_family_fingerprint(path, expected, ErrorCode::Busy)
+pub(crate) fn require_family_revision(path: &Path, expected: [u8; 32]) -> Result<()> {
+    require_family_fingerprint(path, expected, ErrorKind::Busy)
 }
 
 /// Copies bounded regular files and returns metadata from the copied main-file handle.
@@ -649,8 +646,8 @@ pub(crate) fn copy_family_into(
     path: &Path,
     directory: &Path,
     durable: bool,
-) -> Result<Option<fs::Metadata>, Failure> {
-    let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
+) -> Result<Option<fs::Metadata>> {
+    let mut remaining = MAX_RAW_BYTES;
     let mut main = None;
     for source in family_paths(path) {
         let Some((input, metadata)) = open_bounded_source(&source, remaining)? else {
@@ -670,12 +667,12 @@ pub(crate) fn copy_family_into(
     Ok(main)
 }
 
-pub(crate) fn family_fingerprint(path: &Path) -> Result<[u8; 32], Failure> {
-    let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
+pub(crate) fn family_fingerprint(path: &Path) -> Result<[u8; 32]> {
+    let mut remaining = MAX_RAW_BYTES;
     family_fingerprint_bounded(path, &mut remaining)
 }
 
-fn family_fingerprint_bounded(path: &Path, remaining: &mut u64) -> Result<[u8; 32], Failure> {
+fn family_fingerprint_bounded(path: &Path, remaining: &mut u64) -> Result<[u8; 32]> {
     let mut state = Sha256::new();
     state.update(b"configuration-storage-raw-family-v1\0");
     let name = path.file_name().unwrap_or_default().as_encoded_bytes();
@@ -703,13 +700,13 @@ fn is_managed_backup_member(name: &str, layout: Layout) -> bool {
 
 /// Bind the selector and the selected family. If selection is ambiguous,
 /// bind only managed backup members, including orphaned sidecars.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BackupFingerprint {
     pub digest: [u8; 32],
     pub selection: BackupSelection,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BackupSelection {
     Checkpoint(String),
     DamagedMarker([u8; 32]),
@@ -720,14 +717,14 @@ pub(crate) fn backup_fingerprint_at(
     root: &Path,
     reservation: Option<&OsStr>,
     layout: Layout,
-) -> Result<BackupFingerprint, Failure> {
+) -> Result<BackupFingerprint> {
     const MAXIMUM_MANAGED_MEMBERS: usize = 1024;
     let mut state = Sha256::new();
     state.update(match layout {
         Layout::Legacy => b"configuration-storage-backup-files-v2\0".as_slice(),
         Layout::Native => b"configuration-storage-native-backup-v1\0".as_slice(),
     });
-    let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
+    let mut remaining = MAX_RAW_BYTES;
     let marker = hash_file_bounded(
         &mut state,
         &root.join(layout.active_backup()),
@@ -771,7 +768,7 @@ pub(crate) fn backup_fingerprint_at(
                 {
                     names.insert(name);
                     if names.len() > MAXIMUM_MANAGED_MEMBERS {
-                        return Err(Failure::new(ErrorCode::RawRecoveryLimitExceeded));
+                        return Err(ErrorKind::TooLarge.into());
                     }
                 }
             }
@@ -794,32 +791,22 @@ pub(crate) fn backup_fingerprint_at(
     })
 }
 
-pub(crate) fn validate_captured_selector(
-    path: &Path,
-    expected: [u8; 32],
-    changed: ErrorCode,
-) -> Result<(), Failure> {
-    if file_digest(path)? != Some(expected) {
-        return Err(Failure::new(changed));
-    }
-    Ok(())
-}
-
-pub(crate) fn file_digest(path: &Path) -> Result<Option<[u8; 32]>, Failure> {
-    let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
+pub(crate) fn file_digest(path: &Path) -> Result<Option<[u8; 32]>> {
+    let mut remaining = MAX_RAW_BYTES;
     Ok(hash_file_bounded(&mut Sha256::new(), path, 0, &mut remaining)?.map(|file| file.digest))
 }
 
-pub(crate) fn require_staged_file(path: &Path, changed: ErrorCode) -> Result<(), Failure> {
-    open_bounded_source(path, MAXIMUM_RAW_RECOVERY_BYTES)?
-        .map(|_| ())
-        .ok_or_else(|| Failure::new(changed))
+pub(crate) fn require_staged_file(path: &Path, changed: ErrorKind) -> Result<()> {
+    open_bounded_source(path, MAX_RAW_BYTES)?
+        .map(drop)
+        .ok_or_else(|| changed.into())
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectionFingerprint {
     pub digest: [u8; 32],
     pub selector_digest: Option<[u8; 32]>,
+    #[cfg(feature = "legacy-sqlite")]
     pub family_digest: Option<[u8; 32]>,
 }
 
@@ -828,19 +815,20 @@ pub(crate) struct SelectionFingerprint {
 pub(crate) fn selection_fingerprint_at(
     root: &Path,
     layout: Layout,
-) -> Result<SelectionFingerprint, Failure> {
+) -> Result<SelectionFingerprint> {
     let mut state = Sha256::new();
     state.update(match layout {
         Layout::Legacy => b"configuration-storage-selection-v1".as_slice(),
         Layout::Native => b"configuration-storage-native-selection-v1".as_slice(),
     });
-    let mut remaining = MAXIMUM_RAW_RECOVERY_BYTES;
+    let mut remaining = MAX_RAW_BYTES;
     let marker = hash_file_bounded(
         &mut state,
         &root.join(layout.active_generation()),
         SMALL_FILE_LIMIT + 1,
         &mut remaining,
     )?;
+    #[cfg_attr(not(feature = "legacy-sqlite"), allow(unused_variables))]
     let family_digest = if let Some(name) = marker
         .as_ref()
         .and_then(|marker| selector_id(&marker.prefix))
@@ -861,37 +849,33 @@ pub(crate) fn selection_fingerprint_at(
     Ok(SelectionFingerprint {
         digest: state.finalize().into(),
         selector_digest: marker.map(|marker| marker.digest),
+        #[cfg(feature = "legacy-sqlite")]
         family_digest,
     })
 }
 
 /// Open an observed source without following links and reject an oversized member
 /// before reading it. Loss after the presence check is a change to the source.
-fn open_bounded_source(
-    path: &Path,
-    remaining: u64,
-) -> Result<Option<(File, fs::Metadata)>, Failure> {
+fn open_bounded_source(path: &Path, remaining: u64) -> Result<Option<(File, fs::Metadata)>> {
     if !exists(path)? {
         return Ok(None);
     }
     let file = open_regular_with(path, |error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            Failure::new(ErrorCode::Busy)
+            ErrorKind::Busy.into()
         } else {
             error.into()
         }
     })?;
     let metadata = file.metadata()?;
     if metadata.len() > remaining {
-        return Err(Failure::new(ErrorCode::RawRecoveryLimitExceeded));
+        return Err(ErrorKind::TooLarge.into());
     }
     Ok(Some((file, metadata)))
 }
 
-fn consume_raw_bytes(remaining: &mut u64, count: u64) -> Result<(), Failure> {
-    *remaining = remaining
-        .checked_sub(count)
-        .ok_or_else(|| Failure::new(ErrorCode::RawRecoveryLimitExceeded))?;
+fn consume_raw_bytes(remaining: &mut u64, count: u64) -> Result<()> {
+    *remaining = remaining.checked_sub(count).ok_or(ErrorKind::TooLarge)?;
     Ok(())
 }
 
@@ -901,7 +885,7 @@ struct HashedFile {
 }
 
 /// Hash the main file followed by every sidecar, including markers of absence.
-fn hash_family(state: &mut Sha256, path: &Path, remaining: &mut u64) -> Result<bool, Failure> {
+fn hash_family(state: &mut Sha256, path: &Path, remaining: &mut u64) -> Result<bool> {
     let main_present = hash_file_bounded(state, path, 0, remaining)?.is_some();
     for sidecar in sidecar_paths(path) {
         hash_file_bounded(state, &sidecar, 0, remaining)?;
@@ -914,7 +898,7 @@ fn hash_file_bounded(
     path: &Path,
     prefix_limit: usize,
     remaining: &mut u64,
-) -> Result<Option<HashedFile>, Failure> {
+) -> Result<Option<HashedFile>> {
     let Some((mut file, _)) = open_bounded_source(path, *remaining)? else {
         state.update([0]);
         return Ok(None);
@@ -937,31 +921,4 @@ fn hash_file_bounded(
     let digest = digest.finalize().into();
     state.update(digest);
     Ok(Some(HashedFile { prefix, digest }))
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn releasing_store_lock_does_not_wait_for_a_duplicated_descriptor() {
-    let directory = tempfile::tempdir().unwrap();
-    let lease = lock(directory.path()).unwrap();
-    let inherited = lease.0.try_clone().unwrap();
-    assert!(matches!(
-        existing_lock(directory.path()),
-        Err(Failure {
-            code: ErrorCode::Busy,
-            ..
-        })
-    ));
-
-    drop(lease);
-    let next = existing_lock(directory.path()).unwrap();
-    drop(inherited);
-    assert!(matches!(
-        existing_lock(directory.path()),
-        Err(Failure {
-            code: ErrorCode::Busy,
-            ..
-        })
-    ));
-    drop(next);
 }

@@ -2,16 +2,10 @@ use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub fn checksum(payload: &[u8]) -> String {
-    Sha256::digest(payload)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
+/// Create a store file as the SQLite versions of this crate wrote it.
 pub fn create(path: &Path, owner: &str, nonce: &str, payload: &[u8]) -> Connection {
     let database = Connection::open(path).unwrap();
-    // Keep the original v1 schema text read from sqlite_master.
+    // The exact schema text matters, because reading compares it.
     database
         .execute_batch(concat!(
             "PRAGMA user_version=1;",
@@ -30,4 +24,11 @@ pub fn write(database: &Connection, owner: &str, nonce: &str, payload: &[u8]) {
             params![owner, nonce, payload, checksum(payload)],
         )
         .unwrap();
+}
+
+pub fn checksum(payload: &[u8]) -> String {
+    Sha256::digest(payload)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

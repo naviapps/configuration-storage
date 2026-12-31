@@ -1,120 +1,126 @@
-# ConfigurationStorage
+# Configuration Storage
 
-Store opaque configuration bytes in Rust with atomic saves, generation checks and
-verified recovery. The application owns encoding, schema validation, editing,
-save scheduling and recovery decisions.
+Crash-safe storage for the settings of a desktop application, with conflict checks, a backup and
+recovery.
 
-## Try it locally
+- **No lost settings.** A save replaces the file atomically. If stored data cannot be read, the crate
+  says so and never starts over with defaults.
+- **No silent overwrites.** Every save names the version it was based on, so an old window or a second
+  process gets a conflict instead of undoing newer changes.
+- **Your format.** The payload is any bytes up to 64 MiB. Serialization, validation and the user
+  interface stay in your application.
 
-Run the [example](examples/standalone-storage.rs) from the SDK checkout.
-It creates a temporary store, saves bytes, rejects a stale edit, restores a
-backup and reopens the store.
+## Usage
 
 ```sh
-cargo run --locked --example standalone-storage
+cargo add configuration-storage
 ```
 
-Use the [Rust toolchain setup](#rust-toolchain) if needed. To test the SDK in a
-new project, follow the [independent client guide](docs/development.md#independent-rust-client).
+Load the settings, and pass their generation back when you save:
 
-## Rust dependency
+```rust,no_run
+use configuration_storage::{Error, ErrorKind, Options, Store};
 
-Before the first crates.io release, use a Git dependency pinned to the full
-commit SHA of the reviewed, published SDK revision.
+fn main() -> Result<(), Error> {
+    let directory = "/Users/me/Library/Application Support/com.example.app/Settings";
+    let store = Store::open(Options::new(directory, "com.example.app"))?;
 
-```toml
-[dependencies]
-configuration-storage = { git = "https://github.com/naviapps/configuration-storage.git", rev = "<FULL_PUBLISHED_COMMIT_SHA>" }
-```
-
-See the [package manifest](Cargo.toml) for the minimum supported Rust version.
-
-The default build operates on the current native store format. Add
-`features = ["legacy-sqlite"]` to that dependency to inspect and migrate legacy
-SQLite stores and checkpoints. The feature builds bundled SQLite and requires a
-C toolchain for the target. See [storage upgrade](docs/RECOVERY.md#storage-upgrade)
-for the Rust and command-line migration paths.
-
-## Open a store
-
-Keep the generation of the bytes the user edits. Pass it back on save to
-detect another writer's changes. This example uses a single byte as an
-application setting. Only an uninitialized store starts with the default.
-
-```rust
-use configuration_storage::{Configuration, ConfigurationStore, Snapshot};
-use std::path::PathBuf;
-
-fn toggle(directory: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    let store = ConfigurationStore::open(Configuration {
-        directory,
-        owner: "com.example.app".into(),
-        maximum_payload_bytes: 4096,
-    })?;
-    let (generation, enabled) = match store.load()? {
-        Snapshot::Uninitialized => (None, false),
-        Snapshot::Initialized(snapshot) => {
-            let enabled = match snapshot.payload.as_slice() {
-                [0] => false,
-                [1] => true,
-                _ => return Err("invalid setting".into()),
-            };
-            (Some(snapshot.generation), enabled)
-        }
+    // `None` means a new store. Damaged data is an error.
+    let (generation, mut settings) = match store.load()? {
+        Some(snapshot) => (Some(snapshot.generation), snapshot.payload),
+        None => (None, b"defaults".to_vec()),
     };
-    store.save(generation.as_deref(), &[u8::from(!enabled)])?;
+
+    settings.extend(b" and an edit");
+    match store.save(generation.as_ref(), &settings) {
+        Ok(_generation) => println!("Saved"),
+        Err(error) if error.kind() == ErrorKind::Conflict => println!("Load again and merge"),
+        Err(error) => return Err(error),
+    }
     Ok(())
 }
 ```
 
-Choose an absolute directory without `..` or NUL bytes. The store resolves
-parent aliases and rejects symbolic links at the managed root and its files.
-`store.configuration()` returns the resolved directory. Use a stable owner ID
-of 1 to 1,024 ASCII letters, digits, dots, underscores or hyphens. Set the
-payload limit between 1 byte and `MAXIMUM_PAYLOAD_BYTES` (64 MiB).
+Give the store a directory of its own. It works on macOS, Windows and Linux. Calls block for file
+access but never wait for a lock: if another process is using the store, they fail with `Busy`.
 
-`open` claims an empty directory or opens a matching store. For tools that
-must leave absent stores alone, use `ConfigurationStore::open_existing`. It
-requires the root, matching owner marker and lock. An absent root returns
-`StoreMissing`. A missing or foreign marker returns `OwnerMismatch`.
+## Backups
 
-## Explicit writes
+Make a backup once your application has accepted the current settings. The closure sees the backup
+that would be overwritten:
 
-Use `None` only for the first save. Even an empty payload counts as initialized.
-Validate defaults and stored bytes before editing. On a load error, preserve
-the store and follow [backup and recovery](docs/RECOVERY.md).
+```rust,no_run
+use configuration_storage::{BackupAction, Error, Generation, Store};
 
-Keep the generation returned by a successful save. Saving identical bytes
-leaves it unchanged. If you get `Conflict`, keep the draft and reconcile it
-with the newly loaded state. A background read never advances a draft's baseline.
-`load_if_changed(&known_generation)` returns `None` for a verified match or the
-verified snapshot from that read, including `Some(Snapshot::Uninitialized)`.
+fn back_up(store: &Store, accepted: &Generation) -> Result<(), Error> {
+    store.back_up(accepted, |existing| {
+        if is_valid(&existing.payload) {
+            Ok(BackupAction::Replace)
+        } else {
+            Ok(BackupAction::Retain)
+        }
+    })
+}
 
-Use `save_generation` to get just the committed generation. With
-`save_generation_checked`, the final precondition runs under the store lease before
-writing. Its error must implement `From<configuration_storage::Failure>`.
-Do not reenter the store from this check. Concurrent calls can return `Busy`.
+fn is_valid(payload: &[u8]) -> bool {
+    todo!("parse the settings")
+}
+```
 
-Cancel before dispatch when possible. Always collect the result of a dispatched
-write because it may commit after cancellation.
+`Retain` keeps the existing file next to the new backup. Damaged backups are always kept.
 
-## Recovery and development
+## Recovery
 
-See [backup and recovery](docs/RECOVERY.md) for checkpoints, restore and the
-`configuration-storage-migrate` command. The [development guide](docs/development.md)
-covers source checks and packaging.
+Restoring takes two steps. A review holds the exact bytes, and the restore stops if anything changed
+since:
 
-## Rust toolchain
+```rust,no_run
+# use configuration_storage::{Error, Store};
+fn recover(store: &Store) -> Result<(), Error> {
+    let review = store.review_backup()?;
+    if is_valid(review.payload()) {
+        store.restore(&review)?;
+    }
+    Ok(())
+}
+# fn is_valid(_: &[u8]) -> bool { true }
+```
 
-Install [rustup](https://rust-lang.org/tools/install/) and a native linker.
-On Windows, follow the [MSVC setup guide](https://rust-lang.github.io/rustup/installation/windows-msvc.html)
-for the C++ Build Tools and Windows SDK. Use `rustup show active-toolchain` in the
-checkout to verify the [pin](rust-toolchain.toml). If another tool manager supplies
-Cargo, put the rustup bin directory first on `PATH` (`$CARGO_HOME/bin`, or
-`.cargo/bin` under your home directory by default).
+| Source                    | Review with                                                                     |
+| ------------------------- | ------------------------------------------------------------------------------- |
+| The backup                | `review_backup`                                                                 |
+| Replaced or kept files    | `review_snapshot`, with an ID from `snapshots` or `summarize_snapshots`         |
+| An exported recovery copy | `review_payload`, after `RecoveryCopy::read`. Export with `RecoveryDestination` |
+| An unsaved draft          | `review_payload`                                                                |
+
+A restore keeps the file it replaces. An ordinary save does not, so the store is not a history.
+`Error::recovery_directory` names a copy of the damaged files for inspection.
+
+Checksums find accidental damage. They do not protect against someone who can write to the directory,
+and the payload is not encrypted.
+
+## Stores from older versions
+
+Development versions before 0.1 kept the settings in SQLite. The `legacy-sqlite` feature reads such stores, and
+`Store::migrate_legacy` converts them without changing payloads or generations. It bundles SQLite and
+needs a C compiler. There is also a command:
+
+```sh
+cargo install configuration-storage --features legacy-sqlite
+configuration-storage-migrate --help
+```
+
+The `serde` feature serializes `Generation`, `ErrorKind` and `SnapshotSource`.
+
+## Development
+
+Before opening a pull request, run `mise run check` with [mise](https://mise.jdx.dev/) and a C
+compiler. The tests use temporary stores.
+
+For a release, update the version in `Cargo.toml` and `Cargo.lock`. Commit to `main` and push a
+matching tag such as `v0.2.0`. The Release workflow runs the checks, publishes to crates.io with
+Trusted Publishing and creates the GitHub release. Run it manually to check authentication only.
 
 ## License
 
-This project is available under the [MIT License](LICENSE). See the
-[third-party notices guidance](docs/development.md#third-party-notices) when
-distributing binaries.
+[MIT](https://github.com/naviapps/configuration-storage/blob/main/LICENSE)

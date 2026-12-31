@@ -1,120 +1,27 @@
 use configuration_storage::{
-    Configuration, ConfigurationStore, MAXIMUM_CANDIDATES_PER_PAGE, RecoveryDestination,
-    SnapshotCandidateSource,
+    MAX_PAGE_SIZE, MAX_PAYLOAD_BYTES, Options, RecoveryDestination, SnapshotSource, Store,
 };
 use std::{
     env,
     error::Error,
     ffi::{OsStr, OsString},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::ExitCode,
 };
 
 const USAGE: &str = "\
-Usage: configuration-storage-migrate upgrade <STORE> <OWNER> <MAX_PAYLOAD_BYTES>
-       configuration-storage-migrate list <STORE> <OWNER> <MAX_PAYLOAD_BYTES> [--source <generation|backup>] [CURSOR]
-       configuration-storage-migrate export <STORE> <OWNER> <MAX_PAYLOAD_BYTES> <CANDIDATE_ID> <NEW_COPY>
+Usage: configuration-storage-migrate upgrade <STORE> <OWNER>
+       configuration-storage-migrate list <STORE> <OWNER> [--source <generation|backup>] [AFTER]
+       configuration-storage-migrate export <STORE> <OWNER> <SNAPSHOT_ID> <NEW_FILE>
 
-Use absolute paths for STORE and NEW_COPY. MAX_PAYLOAD_BYTES must match the host's limit.";
+upgrade  Convert a SQLite store and its backup. The SQLite files are kept.
+list     Print each snapshot's ID, source and whether it is selected.
+export   Write one snapshot to a recovery copy. An existing file is never replaced.
 
-enum Command<'a> {
-    Upgrade,
-    List {
-        after: Option<&'a str>,
-        source: Option<SnapshotCandidateSource>,
-    },
-    Export {
-        id: &'a str,
-        output: &'a Path,
-    },
-}
+STORE and NEW_FILE are absolute paths.";
 
-fn input_error(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-fn text(argument: &OsStr) -> io::Result<&str> {
-    argument
-        .to_str()
-        .ok_or_else(|| input_error("Expected UTF-8 for command and identifiers"))
-}
-
-fn run(args: &[OsString], mut stdout: impl Write) -> Result<(), Box<dyn Error>> {
-    if matches!(args, [help] if help == "--help" || help == "-h") {
-        writeln!(stdout, "{USAGE}")?;
-        return Ok(());
-    }
-    let [action, directory, owner, maximum, rest @ ..] = args else {
-        return Err(input_error(USAGE).into());
-    };
-    let command = match (text(action)?, rest) {
-        ("upgrade", []) => Command::Upgrade,
-        ("list", rest) => {
-            let (rest, source) = match rest {
-                [flag, value, rest @ ..] if flag == "--source" => (rest, Some(value)),
-                [rest @ .., flag, value] if flag == "--source" => (rest, Some(value)),
-                _ => (rest, None),
-            };
-            let source = match source {
-                Some(value) if value == "generation" => Some(SnapshotCandidateSource::Generation),
-                Some(value) if value == "backup" => Some(SnapshotCandidateSource::Backup),
-                Some(_) => return Err(input_error("--source must be generation or backup").into()),
-                None => None,
-            };
-            let after = match rest {
-                [] => None,
-                [cursor] if cursor != "--source" => Some(text(cursor)?),
-                _ => return Err(input_error(USAGE).into()),
-            };
-            Command::List { after, source }
-        }
-        ("export", [id, output]) => Command::Export {
-            id: text(id)?,
-            output: Path::new(output),
-        },
-        _ => return Err(input_error(USAGE).into()),
-    };
-    let maximum = text(maximum)?
-        .parse()
-        .map_err(|_| input_error("MAX_PAYLOAD_BYTES must be an integer"))?;
-    let store = ConfigurationStore::open_existing(Configuration {
-        directory: PathBuf::from(directory),
-        owner: text(owner)?.to_owned(),
-        maximum_payload_bytes: maximum,
-    })?;
-    match command {
-        Command::Upgrade => store.migrate_legacy()?,
-        Command::List { after, source } => {
-            let page =
-                store.list_snapshot_candidates(MAXIMUM_CANDIDATES_PER_PAGE, after, source)?;
-            for reference in page.candidates {
-                let source = match reference.source {
-                    SnapshotCandidateSource::Generation => "generation",
-                    SnapshotCandidateSource::Backup => "backup",
-                };
-                let selected = reference
-                    .is_selected
-                    .map_or("unknown", |value| if value { "true" } else { "false" });
-                writeln!(stdout, "candidate\t{}\t{source}\t{selected}", reference.id)?;
-            }
-            if let Some(cursor) = page.next_cursor {
-                writeln!(stdout, "next\t{cursor}")?;
-            }
-        }
-        Command::Export { id, output } => {
-            let destination =
-                RecoveryDestination::resolve(&store.configuration().directory, output, false)?;
-            let candidate = store.read_snapshot_candidate(id)?;
-            destination.create_copy::<Box<dyn Error>>(
-                &candidate.snapshot.payload,
-                maximum,
-                || Ok(()),
-            )?;
-        }
-    }
-    Ok(())
-}
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -125,4 +32,82 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run(args: &[OsString], mut stdout: impl Write) -> Result<()> {
+    if matches!(args, [help] if help == "--help" || help == "-h") {
+        writeln!(stdout, "{USAGE}")?;
+        return Ok(());
+    }
+    let [action, directory, owner, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let open =
+        || -> Result<Store> { Ok(Store::open_existing(Options::new(directory, text(owner)?))?) };
+    match (text(action)?, rest) {
+        ("upgrade", []) => open()?.migrate_legacy()?,
+        ("list", rest) => {
+            let (source, after) = parse_list(rest)?;
+            list(&open()?, source, after, stdout)?;
+        }
+        ("export", [id, output]) => export(&open()?, text(id)?, Path::new(output))?,
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+fn text(argument: &OsStr) -> Result<&str> {
+    argument
+        .to_str()
+        .ok_or_else(|| "expected UTF-8 text".into())
+}
+
+fn parse_list(args: &[OsString]) -> Result<(Option<SnapshotSource>, Option<&str>)> {
+    let (source, rest) = match args {
+        [flag, source, rest @ ..] if flag == "--source" => (Some(source), rest),
+        [rest @ .., flag, source] if flag == "--source" => (Some(source), rest),
+        rest => (None, rest),
+    };
+    let source = match source.map(|source| text(source)).transpose()? {
+        Some("generation") => Some(SnapshotSource::Generation),
+        Some("backup") => Some(SnapshotSource::Backup),
+        Some(_) => return Err("--source must be generation or backup".into()),
+        None => None,
+    };
+    match rest {
+        [] => Ok((source, None)),
+        [after] if after != "--source" => Ok((source, Some(text(after)?))),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn list(
+    store: &Store,
+    source: Option<SnapshotSource>,
+    after: Option<&str>,
+    mut stdout: impl Write,
+) -> Result<()> {
+    let page = store.snapshots(source, after, MAX_PAGE_SIZE)?;
+    for snapshot in page.snapshots {
+        let source = match snapshot.source {
+            SnapshotSource::Generation => "generation",
+            SnapshotSource::Backup => "backup",
+        };
+        let selected = match snapshot.selected {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        writeln!(stdout, "snapshot\t{}\t{source}\t{selected}", snapshot.id)?;
+    }
+    if let Some(next) = page.next {
+        writeln!(stdout, "next\t{next}")?;
+    }
+    Ok(())
+}
+
+fn export(store: &Store, id: &str, output: &Path) -> Result<()> {
+    let destination = RecoveryDestination::resolve(store.directory(), output, false)?;
+    let payload = store.read_snapshot(id)?.snapshot.payload;
+    destination.create(&payload, MAX_PAYLOAD_BYTES, || Ok(()))
 }

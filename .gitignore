@@ -1,9 +1,2 @@
-/.swiftlint/RemoteConfigCache/
-/target/
-/.build/
-/.native-build/
-/Artifacts/
-/build/
-/.swiftpm/
-/Package.resolved
+target/
 .DS_Store

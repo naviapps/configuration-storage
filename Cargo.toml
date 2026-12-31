@@ -1,17 +1,23 @@
 [package]
 name = "configuration-storage"
 version = "0.1.0"
+categories = ["config", "filesystem"]
 edition = "2024"
-include = ["/src/**", "/tests/**", "/examples/**", "/docs/**", "/README.md", "/LICENSE"]
+include = ["/src/**", "/tests/**", "/README.md", "/LICENSE"]
+keywords = ["config", "settings", "atomic", "backup", "storage"]
 license = "MIT"
 publish = ["crates-io"]
 readme = "README.md"
 repository = "https://github.com/naviapps/configuration-storage"
-rust-version = "1.99.1"
-description = "Atomic configuration storage with generation checks, backups and recovery"
+rust-version = "1.89"
+description = "Crash-safe storage for one configuration document, with conflict checks, backup and recovery"
+
+[package.metadata.docs.rs]
+features = ["legacy-sqlite", "serde"]
 
 [features]
 legacy-sqlite = ["dep:rusqlite"]
+serde = ["dep:serde"]
 
 [[bin]]
 name = "configuration-storage-migrate"
@@ -19,7 +25,7 @@ required-features = ["legacy-sqlite"]
 
 [dependencies]
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"], optional = true }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"], optional = true }
 sha2 = "0.11.3"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
@@ -30,7 +36,5 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
 
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = "none"
+[dev-dependencies]
+serde_json = "1"

@@ -1,24 +1,25 @@
-# Configuration storage
+# Configuration Storage
 
-Keep transaction, generation/conflict, integrity, backup and recovery mechanisms in
-Rust. Payload bytes are opaque. Hosts own schemas, semantic validation, migration
-interpretation, editing, save timing and UI. Never import host models, legacy keys,
-commercial policy or platform UI into this package.
+Follow the public contract in [README.md](README.md) and in the doc comments of
+[src/lib.rs](src/lib.rs).
 
-Use Git on main and commit coherent, verified changes. Coordinate commits,
-publication, artifact builds, CI/service/VM lifecycle and consumer pins at repository
-scope. Preserve user data, unsaved edits, original recovery, human QA and sealed releases. No real
-customer/security/credential/sharing changes. Keep Rust source checks and public
-GitHub-hosted CI independent of private dependencies. Keep source and distribution
-workflows in this repository and use `mise run check-package` for local Cargo
-package and installation checks. Use login:false and task-scoped tools. Maintain
-documentation and comments in English.
+Payload bytes are opaque. Applications own schemas, validation, migration of their contents, editing,
+save timing and UI. Never bring their models, legacy keys, commercial policy or platform UI into this
+crate.
 
-Use Git commit revisions for SDK development. Create version tags and releases
-only when explicitly requested for distribution.
+Installed applications hold stores. Keep reading every earlier file format, owner marker and recovery
+copy.
 
-Never seed over an unreadable, missing selected, foreign or newer store. Retain
-old generations on restore. Copy raw SQLite families before automatic recovery;
-raw recovery captures are not verified logical backups. Read-only observation must
-not advance a host writer's baseline. Verify backup identity again on restore after
-host validation.
+Never seed over a store that is unreadable, foreign, newer or missing its selected file. Keep the
+replaced files on restore. Copy a SQLite file with its sidecars before SQLite can recover it. Such raw
+copies are evidence, not verified backups. Reading must not let an old edit overwrite newer data.
+Verify a backup again on restore, after the application has checked its payload.
+
+A test that needs a race changes the files from the phase hook in [src/tests.rs](src/tests.rs), never
+by timing. Use temporary stores only.
+
+Use `mise run check`. It lints the code of every platform but tests only the current one. Report
+which platforms you ran.
+
+Use Git revisions during development. Create version tags and releases only when asked.
+Write maintained code, comments and documentation in English.

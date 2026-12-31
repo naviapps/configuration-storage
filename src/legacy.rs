@@ -1,6 +1,8 @@
+//! Read-only support for stores that kept their snapshots in SQLite.
+
 use crate::{
-    Configuration, ErrorCode, Failure,
-    snapshot::{VerifiedSnapshot, editing_generation, payload_digest},
+    Error, ErrorKind, Generation, Options, Result, files,
+    snapshot::{Record, payload_checksum},
 };
 use rusqlite::{Connection, OpenFlags, params, types::ValueRef};
 use std::{
@@ -15,12 +17,12 @@ const STORE_SCHEMA: &str = "CREATE TABLE store_state (id INTEGER PRIMARY KEY CHE
 /// This store uses single-database transactions. A rollback journal that names
 /// a super-journal can make SQLite open or delete files outside the managed family.
 /// Reject the reference without resolving it, for both live and copied databases.
-fn refuse_external_journal(path: &Path) -> Result<(), Failure> {
-    let journal = crate::filesystem::family_member(path, "-journal");
-    if !crate::filesystem::exists(&journal)? {
+fn refuse_external_journal(path: &Path) -> Result<()> {
+    let journal = files::family_member(path, "-journal");
+    if !files::exists(&journal)? {
         return Ok(());
     }
-    let mut file = crate::filesystem::open_regular(&journal)?;
+    let mut file = files::open_regular(&journal)?;
     if file.metadata()?.len() < 16 {
         return Ok(());
     }
@@ -30,14 +32,14 @@ fn refuse_external_journal(path: &Path) -> Result<(), Failure> {
     if footer[8..] == [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
         && u32::from_be_bytes(footer[..4].try_into().unwrap()) != 0
     {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
     Ok(())
 }
 
-fn open(path: &Path, write: bool) -> Result<Connection, Failure> {
-    crate::filesystem::regular(path)?;
-    crate::filesystem::check_raw_family_size(path)?;
+fn open(path: &Path, write: bool) -> Result<Connection> {
+    files::regular(path)?;
+    files::check_raw_family_size(path)?;
     refuse_external_journal(path)?;
     let connection = Connection::open_with_flags(
         path,
@@ -50,13 +52,9 @@ fn open(path: &Path, write: bool) -> Result<Connection, Failure> {
     connection.busy_timeout(Duration::from_millis(100))?;
     Ok(connection)
 }
-fn read<T>(
-    connection: &Connection,
-    configuration: &Configuration,
-    project: impl FnOnce(VerifiedSnapshot<&[u8]>) -> Result<T, Failure>,
-) -> Result<T, Failure> {
+fn read(connection: &Connection, options: &Options) -> Result<Record> {
     if connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 1 {
-        return Err(Failure::new(ErrorCode::UnsupportedFormatVersion));
+        return Err(ErrorKind::UnsupportedVersion.into());
     }
     // Reject any additional schema object without copying untrusted SQL text into Rust.
     let mut schema = connection.prepare(
@@ -71,7 +69,7 @@ fn read<T>(
         != Some(true)
         || rows.next()?.is_some()
     {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
     // Compare ownership without materializing it. Limit UUID text to its longest
     // accepted representation (urn:uuid: plus a hyphenated UUID). Count characters
@@ -86,86 +84,89 @@ fn read<T>(
          FROM store_state
          WHERE id=1 AND NOT EXISTS (SELECT 1 FROM store_state WHERE id<>1)",
     )?;
-    let mut rows = statement.query(params![
-        configuration.owner,
-        configuration.maximum_payload_bytes as i64
-    ])?;
-    let row = rows
-        .next()?
-        .ok_or_else(|| Failure::new(ErrorCode::InvalidStoredData))?;
+    let mut rows = statement.query(params![options.owner, options.max_payload_bytes as i64])?;
+    let row = rows.next()?.ok_or(ErrorKind::Damaged)?;
     match row.get::<_, Option<bool>>(0)? {
         Some(true) => {}
-        Some(false) => return Err(Failure::new(ErrorCode::OwnerMismatch)),
-        None => return Err(Failure::new(ErrorCode::InvalidStoredData)),
+        Some(false) => return Err(ErrorKind::OwnerMismatch.into()),
+        None => return Err(ErrorKind::Damaged.into()),
     }
     let (nonce, checksum): (String, String) = (row.get(1)?, row.get(2)?);
     if Uuid::parse_str(&nonce).is_err() {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
     let ValueRef::Blob(payload) = row.get_ref(3)? else {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     };
-    if payload_digest(payload) != checksum {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+    if payload_checksum(payload) != checksum {
+        return Err(ErrorKind::Damaged.into());
     }
-    project(VerifiedSnapshot {
-        generation: editing_generation(&configuration.owner, &nonce, &checksum),
-        payload,
+    Ok(Record {
+        generation: Generation::new(&options.owner, &nonce, &checksum),
+        payload: payload.to_vec(),
         nonce,
         checksum,
     })
 }
 
-pub(crate) enum SnapshotRead {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
     VerifiedReadOnly,
-    /// Only for a disposable copy: opening SQLite may consume its copied sidecars.
-    InspectionCopy,
+    /// Let SQLite replay a journal or WAL, which may consume the copied sidecars.
+    Recover,
 }
 
-/// Read the old format without letting SQLite touch the original journal or WAL.
+/// Read a private copy of the store file and its sidecars, so SQLite never touches the originals.
 pub(crate) fn read_captured(
     path: &Path,
-    configuration: &Configuration,
+    options: &Options,
     expected_revision: Option<[u8; 32]>,
-) -> Result<(VerifiedSnapshot, std::fs::Metadata), Failure> {
-    use crate::filesystem;
-
+) -> Result<(Record, std::fs::Metadata)> {
     let workspace = tempfile::Builder::new()
         .prefix("configuration-legacy-")
         .tempdir()?;
-    let metadata = filesystem::copy_family_into(path, workspace.path(), false)?
-        .ok_or_else(|| Failure::new(ErrorCode::InvalidStoredData))?;
-    let captured = workspace.path().join(path.file_name().unwrap());
-    let revision = filesystem::family_fingerprint(&captured)?;
+    let metadata =
+        files::copy_family_into(path, workspace.path(), false)?.ok_or(ErrorKind::Damaged)?;
+    let copy = workspace.path().join(path.file_name().unwrap());
+    // Fingerprint the copy before SQLite recovery can change it.
+    let revision = files::family_fingerprint(&copy)?;
     if expected_revision.is_some_and(|expected| expected != revision) {
-        return Err(Failure::new(ErrorCode::Busy));
+        return Err(ErrorKind::Busy.into());
     }
-    let result = with_snapshot(
-        &captured,
-        configuration,
-        SnapshotRead::InspectionCopy,
-        |row| Ok(row.into_owned()),
-    );
-    // Compare the original with the bytes actually copied, including sidecars. The
-    // private SQLite recovery may already have changed the copy at this point.
-    filesystem::require_family_revision(path, revision)?;
-    Ok((result?, metadata))
+    let record = read_copy(&copy, options, Access::Recover);
+    files::require_family_revision(path, revision)?;
+    Ok((record?, metadata))
 }
 
-/// Project verified bytes while SQLite still owns them.
-pub(crate) fn with_snapshot<T>(
-    path: &Path,
-    configuration: &Configuration,
-    mode: SnapshotRead,
-    project: impl FnOnce(VerifiedSnapshot<&[u8]>) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    let mut connection = open(path, matches!(mode, SnapshotRead::InspectionCopy))?;
+/// Read a disposable copy of a store file.
+pub(crate) fn read_copy(path: &Path, options: &Options, access: Access) -> Result<Record> {
+    let mut connection = open(path, access == Access::Recover)?;
     let transaction = connection.transaction()?;
-    let status: String = transaction.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    let status: String = transaction.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if status != "ok" {
-        return Err(Failure::new(ErrorCode::InvalidStoredData));
+        return Err(ErrorKind::Damaged.into());
     }
-    let result = read(&transaction, configuration, project)?;
+    let record = read(&transaction, options)?;
     transaction.commit()?;
-    Ok(result)
+    Ok(record)
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        use rusqlite::ErrorCode as Code;
+        let kind = match (&error, error.sqlite_error_code()) {
+            (
+                rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::IntegralValueOutOfRange(..)
+                | rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::Utf8Error(..)
+                | rusqlite::Error::QueryReturnedNoRows,
+                _,
+            )
+            | (_, Some(Code::DatabaseCorrupt | Code::NotADatabase)) => ErrorKind::Damaged,
+            (_, Some(Code::DatabaseBusy | Code::DatabaseLocked)) => ErrorKind::Busy,
+            _ => ErrorKind::Io,
+        };
+        Self::with_source(kind, error)
+    }
 }

@@ -1,54 +1,25 @@
-min_version = "2026.10.15"
-
 [settings]
-# Keep pinned tools ahead of system copies inside tasks.
-activate_aggressive = true
 idiomatic_version_file_enable_tools = ["rust"]
 
-[vars]
-dprint_version = "0.67.2"
+[tools]
+dprint = "0.67.2"
 
+# Bundled SQLite needs a C compiler for its target, so other platforms are linted without it.
 [tasks.check]
-description = "Run source and quality checks"
-depends = ["check-source", "check-quality"]
-
-[tasks.check-source]
-description = "Check Rust formatting, lint and tests"
+description = "Check format, lint, tests and documentation"
 run = [
-  "cargo fmt --all -- --check",
-  "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
-  "cargo test --workspace --locked --offline",
-  "cargo clippy --workspace --all-targets --features legacy-sqlite --locked --offline -- -D warnings",
-  "cargo test --workspace --features legacy-sqlite --locked --offline",
+  "dprint check",
+  "cargo fmt --check",
+  "cargo clippy --locked --all-targets --features serde --target aarch64-apple-darwin --target x86_64-pc-windows-msvc --target x86_64-unknown-linux-gnu -- -D warnings",
+  "cargo clippy --locked --all-targets --all-features -- -D warnings",
+  "cargo test --locked",
+  "cargo test --locked --all-features",
+  "cargo doc --locked --no-deps --all-features",
 ]
-
-[tasks.check-quality]
-description = "Check document and config formatting, unused Rust dependencies and workflow correctness"
-run = [
-  "dprint check --config .dprint.json --config-discovery=false",
-  "cargo-machete",
-  "arbitre --profile=correctness --no-online --shellcheck= --pyflakes=",
-]
-
-[tasks.check-quality.tools]
-arbitre = "3.1.0"
-dprint = "{{ vars.dprint_version }}"
-"github:bnjbvr/cargo-machete" = { version = "0.10.1", platforms.windows-arm64.asset_pattern = "*-x86_64-pc-windows-msvc.tar.gz" }
+env = { RUSTDOCFLAGS = "-D warnings" }
 
 [tasks.format]
-description = "Format Rust sources, documents and configuration"
-tools.dprint = "{{ vars.dprint_version }}"
 run = [
-  "dprint fmt --config .dprint.json --config-discovery=false",
-  "cargo fmt --all",
-]
-
-[tasks.check-package]
-description = "Verify Cargo packaging, client examples and migration command installation"
-run = [
-  "cargo package --locked --offline --allow-dirty",
-  "cargo package --locked --offline --allow-dirty --features legacy-sqlite",
-  "cargo run --locked --offline --example standalone-storage",
-  "cargo run --locked --offline --features legacy-sqlite --example standalone-storage",
-  "cargo test --locked --offline --features legacy-sqlite --test migration_cli -- --ignored",
+  "dprint fmt",
+  "cargo fmt",
 ]
