@@ -3,10 +3,10 @@
 Crash-safe storage for the settings of a desktop application, with conflict checks, a backup and
 recovery.
 
-- **No lost settings.** A save replaces the file atomically. If stored data cannot be read, the crate
-  says so and never starts over with defaults.
-- **No silent overwrites.** Every save names the version it was based on, so an old window or a second
-  process gets a conflict instead of undoing newer changes.
+- **No lost settings.** A save replaces the file atomically. If stored data cannot be read, the
+  crate says so and never starts over with defaults.
+- **No silent overwrites.** Every save names the version it was based on, so an old window or a
+  second process gets a conflict instead of undoing newer changes.
 - **Your format.** The payload is any bytes up to 64 MiB. Serialization, validation and the user
   interface stay in your application.
 
@@ -16,7 +16,7 @@ recovery.
 cargo add configuration-storage
 ```
 
-Load the settings, and pass their generation back when you save:
+Load the settings, and pass their generation, the ID of the saved version, back when you save:
 
 ```rust,no_run
 use configuration_storage::{Error, ErrorKind, Options, Store};
@@ -96,30 +96,19 @@ fn recover(store: &Store) -> Result<(), Error> {
 A restore keeps the file it replaces. An ordinary save does not, so the store is not a history.
 `Error::recovery_directory` names a copy of the damaged files for inspection.
 
-Checksums find accidental damage. They do not protect against someone who can write to the directory,
-and the payload is not encrypted.
+Checksums find accidental damage. They do not protect against someone who can write to the
+directory, and the payload is not encrypted.
 
-## Stores from older versions
+## Features
 
-Development versions before 0.1 kept the settings in SQLite. The `legacy-sqlite` feature reads such stores, and
-`Store::migrate_legacy` converts them without changing payloads or generations. It bundles SQLite and
-needs a C compiler. There is also a command:
-
-```sh
-cargo install configuration-storage --features legacy-sqlite
-configuration-storage-migrate --help
-```
-
-The `serde` feature serializes `Generation`, `ErrorKind` and `SnapshotSource`.
+- `serde` serializes `Generation`, `ErrorKind` and `SnapshotSource`.
+- `legacy-sqlite` converts the SQLite stores of development versions before 0.1 with
+  `Store::migrate_legacy`. It needs a C compiler.
 
 ## Development
 
-Before opening a pull request, run `mise run check` with [mise](https://mise.jdx.dev/) and a C
-compiler. The tests use temporary stores.
-
-For a release, update the version in `Cargo.toml` and `Cargo.lock`. Commit to `main` and push a
-matching tag such as `v0.2.0`. The Release workflow runs the checks, publishes to crates.io with
-Trusted Publishing and creates the GitHub release. Run it manually to check authentication only.
+Run `mise run check` with [mise](https://mise.jdx.dev/) and a C compiler. The tests use temporary
+stores.
 
 ## License
 
