@@ -37,6 +37,12 @@ jobs:
         with:
           persist-credentials: false
       # Keep in sync with rust-version in Cargo.toml.
-      - run: rustup toolchain install 1.89 --profile minimal
-      - run: cargo +1.89 check --locked --all-targets
+      - run: >-
+          rustup toolchain install 1.89 --profile minimal
+          --target aarch64-apple-darwin,x86_64-pc-windows-msvc
+      - run: >-
+          cargo +1.89 check --locked --all-targets
+          --target aarch64-apple-darwin
+          --target x86_64-pc-windows-msvc
+          --target x86_64-unknown-linux-gnu
       - run: cargo +1.89 check --locked --all-targets --all-features
